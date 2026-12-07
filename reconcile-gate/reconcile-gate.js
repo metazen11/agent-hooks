@@ -632,23 +632,54 @@ function prCreateDenyReason(args, seg, cwd) {
 
 // ── Main ─────────────────────────────────────────────────────
 
+// Read-only/safe `gh pr` subcommands (merge --admin is hard-denied separately); create/new are gated.
+const PR_SAFE = new Set(['view', 'list', 'checks', 'diff', 'status', 'comment', 'edit', 'ready', 'close', 'reopen',
+    'review', 'checkout', 'merge']);
+const PR_CREATE = new Set(['create', 'new']);
 // gh built-ins cannot be shadowed by aliases, so only other first words need `gh alias list`.
 const GH_BUILTINS = new Set(['pr', 'api', 'run', 'issue', 'repo', 'auth', 'workflow', 'release', 'search', 'status', 'gist', 'alias',
     'config', 'browse', 'cache', 'codespace', 'completion', 'extension', 'gpg-key', 'label', 'org', 'project', 'ruleset',
     'secret', 'variable', 'ssh-key', 'help', 'version', 'attestation', 'agent-task', 'copilot', 'preview']);
-// Name of a configured gh alias that expands to `pr create` and is run by a segment, or null.
-// Errors (incl. deadline) are ignored: they must not block every gh call.
-function aliasToPrCreate(segs) {
-    const words = segs.filter((g) => g.prog === 'gh' && g.args[0] && !g.args[0].startsWith('-') && !GH_BUILTINS.has(g.args[0]));
-    if (!words.length) return null;
+const DIRECT = (what) => `reconcile-gate: ${what}: run gh pr <cmd> directly (plain \`gh [-R x] pr <sub>\`, no wrapper, alias, or flags before the subcommand).`;
+
+// Deny reason for a configured alias word that could reach pr create, or for an unreadable alias list.
+function aliasDenial(words) {
     let out;
     try {
         out = execFileSync('gh', ['alias', 'list'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
             timeout: left(GH_TIMEOUT_MS), env: GH_ENV() });
-    } catch (e) { return null; }
-    const bad = new Set(out.split('\n').map((l) => /^([^:\s]+):\s*(.*)$/.exec(l)).filter((m) => m && /\bpr\s+create\b/.test(m[2])).map((m) => m[1]));
-    const hit = words.find((g) => bad.has(g.args[0]));
-    return hit ? hit.args[0] : null;
+    } catch (e) { return DIRECT(`cannot read gh aliases to check '${words[0]}'`); }
+    for (const line of out.split('\n')) {
+        const m = /^([^:\s]+):\s*(.*)$/.exec(line);
+        if (!m || !words.includes(m[1])) continue;
+        const exp = m[2].trim().split(/\s+/);
+        const ok = !m[2].trim().startsWith('!') && GH_BUILTINS.has(exp[0]) && (exp[0] !== 'pr' || PR_SAFE.has(exp[1]));
+        if (!ok) return DIRECT(`gh alias '${m[1]}' is a shell alias or can reach pr create`);
+    }
+    return null;
+}
+
+function prAllowlistDenial(segTokens) {
+    const isGh = (t) => /^(\S*\/)?gh$/.test(t);
+    const words = [];
+    for (const w of segTokens) {
+        // bash -c '...gh pr...' / eval: the command hides in one token
+        if ((w.includes('-c') || w[0] === 'eval') && w.some((t) => /(^|[\s/])gh\s/.test(t) && /\bpr\b/.test(t))) return DIRECT('wrapped gh pr command');
+        const i = w.findIndex(isGh);
+        if (i < 0) continue;
+        // gh must sit in command position (wrapper words/assignments/flags/paths before it); prose is not a command
+        const lead = w.slice(0, i).every((t) => /^(command|builtin|exec|env|sudo|doas|nohup|time|nice|xargs|stdbuf|timeout)$|^[A-Za-z_]\w*=|^-|^\/|^\d+$/.test(t));
+        if (!lead) continue;
+        const seg = normalize(w);
+        if (!seg || seg.prog !== 'gh') { if (w.slice(i + 1).includes('pr')) return DIRECT('wrapped gh pr command'); continue; }
+        const [a0, a1] = seg.args;
+        if (a0 === 'pr') {
+            if (!PR_SAFE.has(a1) && !PR_CREATE.has(a1)) return DIRECT(`gh pr ${a1 || ''} is not an allowed form`);
+        } else if (a0 && a0.startsWith('-') && seg.args.includes('pr')) {
+            return DIRECT('flags before the gh pr subcommand');
+        } else if (a0 && !a0.startsWith('-') && !GH_BUILTINS.has(a0)) words.push(a0);
+    }
+    return words.length ? aliasDenial(words) : null;
 }
 
 function main() {
@@ -660,8 +691,8 @@ function main() {
     // `cd` is followed ONLY as `cd <literal path> && ...` (one cd, top-level &&, no
     // subshell/braces/pipes/||/&/backticks). Any other cd => cdBad => gh pr create is refused.
     const cmd = toolInput.command || '';
-    const segTokens = splitSegments(cmd);
     const plain = (t) => t.replace(/\\/g, '');
+    const segTokens = splitSegments(cmd).map((tk) => tk.map(plain));
     // Count directory changes from raw text AND quote-stripped tokens; any disagreement
     // (`'cd'`, `c\d`) or anything but ONE absolute `cd <path> && ...` => cdBad.
     const rawDirs = (cmd.match(/(^|[^\w./-])(cd|pushd|popd|chdir)(\s|$)/g) || []).length;
@@ -681,17 +712,12 @@ function main() {
         const seg = normalize(tokens);
         if (seg) { seg.cwd = cwd; seg.cdBad = cdBad; seg.envBad = envBad; seg.cmd = cmd; segs.push(seg); }
     }
-    const isPrCreate = (g) => g.prog === 'gh' && g.args[0] === 'pr' && g.args[1] === 'create';
-    // Wrappers/aliases are not parsed: every `pr create` in the text must be a plain gated `gh pr create`.
+    const isPrCreate = (g) => g.prog === 'gh' && g.args[0] === 'pr' && (g.args[1] === 'create' || g.args[1] === 'new');
+    // ALLOWLIST for anything involving `gh ... pr`: only plain `gh [-R x] pr <safe-sub>` or the one
+    // gated create/new form. Wrappers, aliases, flags before the subcommand, unknown subcommands: deny.
     if (!cmd.includes(BYPASS_FLAG)) {
-        const text = stripNonExecutableHereDocs(cmd, false);
-        // only when a gh-ish word is present (`mygh pr create` is not gh, same as before)
-        const mentions = /\bgh\b/.test(text) ? (text.match(/\bpr\s+create\b/g) || []).length : 0;
-        if (mentions > segs.filter(isPrCreate).length) {
-            return deny('reconcile-gate: run gh pr create directly (no wrapper/alias: command, env, sudo, bash -c, \\gh, a path to gh), so the gate can see it.');
-        }
-        const alias = aliasToPrCreate(segs);
-        if (alias) return deny(`reconcile-gate: gh alias '${alias}' expands to pr create; run gh pr create directly so the gate can see it.`);
+        const why = prAllowlistDenial(segTokens);
+        if (why) return deny(why);
     }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.

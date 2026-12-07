@@ -186,7 +186,7 @@ HOOK_CWD="$MK" assert_decision "pushd <unmarked> && gh pr create: refused"   "de
 HOOK_CWD="$MK" assert_decision "popd && gh pr create: refused"               "deny" "Bash" "popd && gh pr create $FEATR"
 HOOK_CWD="$MK" assert_decision "chdir-style: refused"                        "deny" "Bash" "chdir $UM && gh pr create $FEATR"
 HOOK_CWD="$UM" assert_decision "relative cd: refused"                        "deny" "Bash" "cd ../$(basename "$MK") && gh pr create $FEATR"
-for W in "command gh pr create" "env FOO=1 gh pr create" "env -C $UM gh pr create" "sudo gh pr create" "\\gh pr create" "/usr/bin/gh pr create" "bash -c 'gh pr create"; do
+for W in "command gh pr create" "env FOO=1 gh pr create" "env -C $UM gh pr create" "sudo gh pr create" "/usr/bin/gh pr create" "bash -c 'gh pr create"; do
   CMD="$W $FEATR"; [ "${W#bash}" != "$W" ] && CMD="$CMD'"
   HOOK_CWD="$MK" assert_decision "wrapper [$W]: refused" "deny" "Bash" "$CMD"
 done
@@ -196,7 +196,7 @@ export GH_FAKE_ALIASES=$'ship:\tpr create\nco:\tpr checkout'
 HOOK_CWD="$MK" assert_decision "gh alias expanding to pr create: refused"    "deny"  "Bash" "gh ship $FEATR"
 HOOK_CWD="$MK" assert_decision "unrelated gh alias: allowed"                 "allow" "Bash" "gh co 5"
 HOOK_CWD="$MK" assert_decision "gh api not alias-checked: allowed"           "allow" "Bash" "gh api user"
-GH_FAKE=fail HOOK_CWD="$MK" assert_decision "alias list errors: ignored, allowed" "allow" "Bash" "gh co 5"
+GH_FAKE=fail HOOK_CWD="$MK" assert_decision "alias list unreadable + unknown word: refused" "deny" "Bash" "gh co 5"
 unset GH_FAKE_ALIASES
 
 echo
@@ -211,6 +211,23 @@ HOOK_CWD="$MK" assert_decision ". env file: refused"                          "d
 HOOK_CWD="$MK" assert_decision "set -a: refused"                              "deny" "Bash" "set -a; gh pr create $FEATR"
 HOOK_CWD="$MK" assert_decision "GIT_DIR=<unmarked>: refused"                  "deny" "Bash" "GIT_DIR=$UM/.git gh pr create $FEATR"
 HOOK_CWD="$OFFGIT" assert_decision "GH_CONFIG_DIR=...: refused"               "deny" "Bash" "GH_CONFIG_DIR=/x gh pr create -R marked/repo $FEATR"
+
+echo
+echo "─── issue #64 review 4: allowlist for gh pr ─"
+HOOK_CWD="$UM" assert_decision "gh pr new = create, gated (unmarked): refused"   "deny"  "Bash" "gh pr new $FEATR"
+HOOK_CWD="$MK" assert_decision "gh pr new (marked): allowed"                      "allow" "Bash" "gh pr new $FEATR"
+HOOK_CWD="$MK" assert_decision "gh pr --repo x create: flags before sub: refused" "deny"  "Bash" "gh pr --repo unmarked/repo create $FEATR"
+HOOK_CWD="$UM" assert_decision "g\\h pr create is gh (unmarked): refused"        "deny"  "Bash" "g\\h pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "\"pr\" create is gated (unmarked): refused"       "deny"  "Bash" "gh \"pr\" create $FEATR"
+HOOK_CWD="$MK" assert_decision "gh --foo pr create: flag before pr: refused"      "deny"  "Bash" "gh --foo pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "gh pr frobnicate: unknown sub refused"            "deny"  "Bash" "gh pr frobnicate 1"
+export GH_FAKE_ALIASES=$'sh2:\t!echo hi\nco:\tpr checkout'
+HOOK_CWD="$MK" assert_decision "! shell alias: refused"                           "deny"  "Bash" "gh sh2"
+unset GH_FAKE_ALIASES
+HOOK_CWD="$MK" assert_decision "gh pr view 1 allowed"                              "allow" "Bash" "gh pr view 1"
+HOOK_CWD="$MK" assert_decision "gh pr list allowed"                                "allow" "Bash" "gh pr list --state open"
+HOOK_CWD="$MK" assert_decision "gh -R o/r pr checks 3 allowed"                     "allow" "Bash" "gh -R o/r pr checks 3"
+HOOK_CWD="$MK" assert_decision "gh issue comment mentioning pr allowed"            "allow" "Bash" "gh issue comment 5 --body pr"
 
 echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"
