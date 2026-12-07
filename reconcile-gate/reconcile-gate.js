@@ -641,7 +641,7 @@ const PR_CREATE = new Set(['create', 'new']);
 const GH_BUILTINS = new Set(['pr', 'api', 'run', 'issue', 'repo', 'auth', 'workflow', 'release', 'search', 'status', 'gist', 'alias',
     'config', 'browse', 'cache', 'codespace', 'completion', 'extension', 'gpg-key', 'label', 'org', 'project', 'ruleset',
     'secret', 'variable', 'ssh-key', 'help', 'version', 'attestation', 'agent-task', 'copilot', 'preview']);
-const DIRECT = (what) => `reconcile-gate: ${what}: run gh pr <cmd> directly (plain \`gh [-R x] pr <sub>\`, no wrapper, alias, or flags before the subcommand).`;
+const DIRECT = (what) => `reconcile-gate: ${what}: run gh pr <cmd> directly (plain \`gh [-R x] pr <sub>\`, no wrapper, alias, or flags before the subcommand; text that mentions gh pr belongs in a file: use --body-file/-F).`;
 
 // Deny reason for a configured alias word that could reach pr create, or for an unreadable alias list.
 function aliasDenial(words) {
@@ -660,61 +660,46 @@ function aliasDenial(words) {
     return null;
 }
 
-// Quoted-delimiter heredoc bodies are inert data: drop them (so commit/PR body prose is not a command).
-// A body fed to a shell/eval/xargs is code: report it when it mentions gh and pr.
-function stripQuotedHereDocs(cmd) {
-    const out = [];
-    let end = null, shellBody = false, shellFed = false, body = [];
-    const flush = () => { if (shellFed && /\bgh\b/.test(body.join('\n')) && /\bpr\b/.test(body.join('\n'))) shellBody = true; body = []; };
-    for (const line of cmd.split('\n')) {
-        if (end !== null) {
-            if (line.trim() === end) { flush(); end = null; out.push(line); } else body.push(line);
-            continue;
-        }
-        out.push(line);
-        const m = /<<-?[ \t]*(['"])(\w+)\1/.exec(line);
-        if (m) { end = m[2]; shellFed = /\b((ba|z|da|k)?sh|eval|source|xargs)\b/.test(line.slice(0, m.index)); }
+// True when text has an unquoted shell separator or expansion character (single quotes are literal;
+// inside double quotes only `$` and backtick expand). A backslash makes the next char literal.
+function hasUnquotedShellSyntax(text) {
+    let q = null;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (q === "'") { if (c === "'") q = null; continue; }
+        if (c === '\\') { i++; continue; }
+        if (q === '"') { if (c === '"') q = null; else if (c === '$' || c === '`') return true; continue; }
+        if (c === "'" || c === '"') q = c;
+        else if (';&|\n`$(){}*?[]~'.includes(c)) return true;
     }
-    return { text: out.join('\n'), shellBody };
+    return false;
 }
 
-// Values of these flags are prose (commit/PR/issue text), not commands, unless they substitute (`$(`/backtick).
-const PROSE_FLAGS = new Set(['-m', '--message', '-b', '--body', '-t', '--title', '-n', '--notes', '--description']);
-
-// ONE rule: a command involving `gh` and `pr` must be exactly one plain simple command
-// `gh [-R x] pr <safe-sub|create|new>` (optionally behind a single absolute `cd /x &&`). Else deny.
+// ONE rule: if `gh` and `pr` both appear ANYWHERE in the raw command (heredoc bodies and message text
+// included), it must be exactly one plain simple command `gh [-R x] pr <safe-sub|create|new>`
+// (optionally behind a single absolute `cd /x &&`) with no unquoted shell syntax. Else deny.
 function prAllowlistDenial(cmd) {
-    const hd = stripQuotedHereDocs(cmd);
-    if (hd.shellBody) return DIRECT('a heredoc feeds a shell with gh pr');
-    const cd = ABS_CD.exec(hd.text);
-    const body = cd ? cd[2] : hd.text;
+    const cd = ABS_CD.exec(cmd);
+    const body = cd ? cd[2] : cmd;
     const segs = splitSegments(body).map((tk) => tk.map((t) => t.replace(/\\/g, '')));
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
-    // words of every token (split on shell punctuation), minus prose-flag values: `(gh`, `alias.x=!gh pr ..`,
-    // `python -c "os.system('gh pr ..')"` all expose their gh/pr words here.
-    let sawGh = false, sawPr = false;
+    const rawWords = cmd.replace(/[\\'"]/g, '').split(/[\s=!;&|()`{}<>$,:/]+/);
+    let involved = rawWords.includes('gh') && rawWords.includes('pr');
     const words = [];
     for (const w of segs) {
         w.forEach((t, i) => {
-            if ((PROSE_FLAGS.has(w[i - 1]) || (i > 0 && (w[0] === 'echo' || w[0] === 'printf'))) && !/\$\(|`/.test(t)) return;
-            const x = t.split(/[\s=!;&|()`{}'"]+/).filter(Boolean);
-            if (x.some(isGh)) sawGh = true;
-            if (x.includes('pr')) sawPr = true;
             if (!isGh(t)) return;
             const a0 = (normalize(w.slice(i)) || { args: [] }).args[0];
-            if (a0 && /[$`]/.test(a0)) sawGh = sawPr = true; // `gh $SUB create`
+            if (a0 && /[$`]/.test(a0)) involved = true; // `gh $SUB create`
             else if (a0 && !a0.startsWith('-') && !GH_BUILTINS.has(a0)) words.push(a0);
         });
     }
-    const involved = sawGh && sawPr;
     if (involved) {
-        const unquoted = body.replace(/'[^']*'|"[^"]*"/g, '""');
-        if (/[;&|\n`]/.test(unquoted) || /\$\(|`/.test(body) || segs.length !== 1) return DIRECT('chained or substituted command');
+        if (hasUnquotedShellSyntax(body) || segs.length !== 1) return DIRECT('chained, substituted or expanded command');
         const w = segs[0];
         if (w[0] !== 'gh') return DIRECT('wrapper, assignment or non-gh command');
-        const n = normalize(w);
-        const pi = w.indexOf('pr');
-        if (!n || n.args[0] !== 'pr' || pi < 0 || w.slice(0, pi + 2).some((t) => /[$`]/.test(t))) return DIRECT('gh pr must follow gh [-R x] directly');
+        const n = normalize(w); // only -R/--repo may sit between gh and pr
+        if (!n || n.args[0] !== 'pr') return DIRECT('gh pr must follow gh [-R x] directly');
         const sub = n.args[1];
         if (!PR_SAFE.has(sub) && !PR_CREATE.has(sub)) return DIRECT(`gh pr ${sub || ''} is not an allowed form`);
     }

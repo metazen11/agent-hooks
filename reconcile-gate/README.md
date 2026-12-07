@@ -78,7 +78,7 @@ After install, restart Claude Code to activate.
 ./reconcile-gate/test-reconcile-gate.sh
 ```
 
-Runs 233 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
+Runs 280 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
 
 ## Decision matrix
 
@@ -100,6 +100,8 @@ Runs 233 cases covering allow/deny paths, the per-project override, the single-t
 
 ### gh+pr allowlist and known limits
 
-Any command containing gh and pr (after quote/backslash stripping, ignoring prose flag values and echo args) must be exactly one plain `gh [-R x] pr SUB` (optionally behind a single absolute `cd /x &&`). SUB is a safe subcommand or create/new (marker-gated). Chains, wrappers, subshells, aliases to pr create/new/merge or `!` shell aliases, and a heredoc feeding a shell are denied. `--force-anyway` is honoured only as an argument of a plain create, and never skips the `--admin` deny.
+If `gh` and `pr` both appear anywhere in the command (message text and heredoc bodies included), the command must be exactly one plain `gh [-R x] pr SUB` (optionally behind a single absolute `cd /x &&`) with no unquoted shell syntax (`; & | newline ` $ ( ) { } * ? [ ] ~`). SUB is a safe subcommand or create/new (marker-gated). Chains, wrappers, subshells, expansions, aliases to pr create/new/merge or `!` shell aliases are denied. There is no prose exemption: text that mentions gh pr goes in a file (`--body-file`, `-F`). `--force-anyway` is honoured only as an argument of a plain create and never skips the `--admin` deny.
 
-Known limit: `gh api repos/o/r/pulls` (PR creation through the API) is not gated.
+Known limits (not gated; GitHub branch protection plus the `agent-gate` required check is the real boundary):
+- `gh api repos/o/r/pulls` (PR creation through the API).
+- Indirect execution via a written script: `echo 'gh pr create ...' > x.sh; bash x.sh`, `bash < x.sh`, `source x.sh`. A hook cannot see the script body at run time (see the follow-up issue).

@@ -227,7 +227,7 @@ unset GH_FAKE_ALIASES
 HOOK_CWD="$MK" assert_decision "gh pr view 1 allowed"                              "allow" "Bash" "gh pr view 1"
 HOOK_CWD="$MK" assert_decision "gh pr list allowed"                                "allow" "Bash" "gh pr list --state open"
 HOOK_CWD="$MK" assert_decision "gh -R o/r pr checks 3 allowed"                     "allow" "Bash" "gh -R o/r pr checks 3"
-HOOK_CWD="$MK" assert_decision "gh issue comment, pr only in prose flag value: allowed" "allow" "Bash" "gh issue comment 5 --body pr"
+HOOK_CWD="$MK" assert_decision "gh issue comment with pr word (no prose exemption): refused" "deny" "Bash" "gh issue comment 5 --body pr"
 
 echo
 echo "─── issue #64 review 5: ONE rule for gh + pr (single plain command) ─"
@@ -242,7 +242,7 @@ HOOK_CWD="$MK" assert_decision "gh pr view 1 && echo: refused (chained)"        
 HOOK_CWD="$MK" assert_decision "gh pr view 1 | cat: refused (piped)"            "deny"  "Bash" "gh pr view 1 | cat"
 HOOK_CWD="$MK" assert_decision "gh pr view \$(x): refused (substitution)"        "deny"  "Bash" 'gh pr view $(echo 1)'
 HOOK_CWD="$MK" assert_decision "heredoc into bash with gh pr: refused"          "deny"  "Bash" $'bash <<\'EOF\'\ngh pr create --base main --head feat/x\nEOF'
-HOOK_CWD="$MK" assert_decision "quoted heredoc prose for cat: allowed"          "allow" "Bash" $'git commit -m "$(cat <<\'EOF\'\nsee gh pr create docs\nEOF\n)"'
+HOOK_CWD="$MK" assert_decision "quoted heredoc prose mentioning gh pr: refused (use a file)" "deny" "Bash" $'git commit -m "$(cat <<\'EOF\'\nsee gh pr create docs\nEOF\n)"'
 export GH_FAKE_ALIASES=$'mrg:\tpr merge --admin\nship:\tpr new'
 HOOK_CWD="$MK" assert_decision "alias -> pr merge: refused"                      "deny"  "Bash" "gh mrg 5"
 HOOK_CWD="$MK" assert_decision "alias -> pr new: refused"                        "deny"  "Bash" "gh ship"
@@ -254,7 +254,7 @@ HOOK_CWD="$OFFGIT" assert_decision "cd /abs && gh pr create -R marked: allowed" 
 echo
 echo "─── issue #64 review 5: reviewer probe table (from marked cwd) ─"
 while IFS= read -r row; do
-  exp="${row%%@@*}"; cmd="${row#*@@}"; cmd="${cmd//FFF/$FEATR}"
+  exp="${row%%@@*}"; cmd="${row#*@@}"; cmd="${cmd//FFF/$FEATR}"; cmd="${cmd//\\n/$'\n'}"
   HOOK_CWD="$MK" assert_decision "probe [$exp] ${cmd:0:48}" "$exp" "Bash" "$cmd"
 done <<'TABLE'
 deny@@xargs gh pr create FFF
@@ -274,7 +274,7 @@ deny@@zsh -c 'gh pr create FFF'
 deny@@bash -c "gh pr create FFF"
 deny@@echo --force-anyway; env gh pr create FFF
 deny@@git -c alias.x='!gh pr create FFF' x
-allow@@echo gh pr create FFF
+deny@@echo gh pr create FFF
 deny@@GH=1 gh pr create FFF
 deny@@python3 -c "import os;os.system('gh pr create FFF')"
 deny@@gh pr merge 1 --admin
@@ -291,8 +291,55 @@ allow@@gh pr  create FFF
 allow@@gh 'pr' 'create' FFF
 allow@@gh pr cr\eate FFF
 allow@@gh pr merge 1 --squash
+deny@@echo x | xargs -t gh pr create FFF
+deny@@sudo -n gh pr create FFF
+deny@@sudo -b gh pr create FFF
+deny@@parallel -t "gh pr create FFF" ::: 1
+deny@@printf 'gh pr create FFF' | bash
+deny@@echo "gh pr create FFF" | sh
+deny@@echo 'gh pr create FFF' | zsh
+deny@@printf '%s\n' 'gh pr create FFF' | bash -s
+deny@@echo x; gh pr create FFF
+deny@@echo x && gh pr create FFF
+deny@@git commit -m x; gh pr create FFF
+deny@@git commit -m "x\ngh pr create FFF"
+deny@@git commit -m x\ngh pr create FFF
+deny@@git commit -m a;gh pr create FFF
 deny@@git commit -m "$(gh pr create FFF)"
-allow@@git commit -m "see gh pr create docs"
+deny@@git commit -m `gh pr create FFF`
+deny@@echo gh pr create FFF > /tmp/x.sh; bash /tmp/x.sh
+deny@@cat <<EOF | bash\ngh pr create FFF\nEOF
+deny@@cat <<'EOF' | sh\ngh pr create FFF\nEOF
+deny@@eval "$(echo gh pr create FFF)"
+deny@@eval 'g'h' pr create FFF'
+deny@@gh -t pr create FFF
+deny@@nice -n 5 gh pr create FFF
+deny@@timeout 5 gh pr create FFF
+deny@@gh pr merge 1 --admin -m x
+deny@@gh pr merge 1 -b x --admin
+deny@@gh pr merge 1 --body x --admin=true
+deny@@gh pr view {1,2}
+deny@@gh pr view *
+deny@@gh pr view 1?
+deny@@gh pr view [1]
+deny@@gh pr view ~
+deny@@gh pr merge 1 ${X}--admin
+deny@@gh pr create FFF --title $'x'
+deny@@gh pr create FFF --title "$X"
+deny@@gh pr create FFF --title "`id`"
+allow@@gh pr create FFF --title '$X'
+allow@@g''h pr create FFF
+allow@@gh pr create FFF -t 'a b'
+allow@@gh pr create -t x FFF
+allow@@gh pr create FFF -b "x"
+allow@@gh pr create FFF --body-file f
+allow@@gh pr create FFF --force-anyway
+allow@@gh pr view 1
+allow@@gh pr list
+allow@@gh pr view 1 -b x
+allow@@gh pr comment 1 -b "see gh pr create"
+deny@@git commit -m "$(gh pr create FFF)"
+deny@@git commit -m "see gh pr create docs"
 TABLE
 
 echo
@@ -409,7 +456,7 @@ assert_decision "merge --admin | tee"              "deny"  "Bash" "gh pr merge 5
 assert_decision "merge --admin after || "          "deny"  "Bash" "false || gh pr merge 5 --admin"
 assert_decision "merge --admin on 2nd line"        "deny"  "Bash" $'echo a\ngh pr merge 5 --admin'
 assert_decision "--admin=true"                     "deny"  "Bash" "gh pr merge 5 --admin=true"
-assert_decision "quoted ; is not a separator"      "allow" "Bash" "echo \"a; gh pr merge 5 --admin\""
+assert_decision "quoted text mentioning gh pr: refused (no prose exemption)" "deny" "Bash" "echo \"a; gh pr merge 5 --admin\""
 assert_decision "quoted && in git commit -m"       "allow" "Bash" "git commit -m \"a && b; c\""
 assert_decision "git push origin feat 2>&1"        "allow" "Bash" "git push origin feat 2>&1"
 assert_decision "chained plain merge allowed"      "allow" "Bash" "cd /tmp && gh pr merge 5 --squash"
