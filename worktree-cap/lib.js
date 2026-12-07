@@ -18,7 +18,8 @@ const HOLD = '.landing-hold';
 const CAP_FILE = '.worktree-cap';
 const WORKTREE_DIRS = ['/.worktrees/', '/.claude/worktrees/'];
 const SHA40 = /^[0-9a-f]{40}$/;
-const TRUNKS = ['dev', 'develop', 'main', 'master'];
+// Fallback order when the repo names no trunk itself: main first (single-trunk repos), develop only if nothing else exists (ude#2743).
+const TRUNKS = ['main', 'master', 'develop', 'dev'];
 
 function git(cwd, args) {
     return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -36,11 +37,22 @@ function repoRoot(cwd) {
 }
 
 /**
- * Landing trunk: the repo's own origin/HEAD target when set (so a repo that lands on main
- * is not judged against a stale origin/develop), else origin/dev|develop|main|master
- * (local branch only if no remote ref).
+ * Landing trunk, per repo (ude#2743), first that resolves:
+ *  1. `.reconcile-gate.json` {"model":"single-trunk"} on origin/main|master (or the checkout) => that branch;
+ *  2. the repo's own origin/HEAD target (its default branch);
+ *  3. origin/main, origin/master, origin/develop, origin/dev (local branch only if no remote ref).
+ * A repo that lands on main is never judged against a stale origin/develop.
  */
+function singleTrunkMarker(root) {
+    for (const t of ['main', 'master']) {
+        const txt = tryGit(root, ['show', `origin/${t}:.reconcile-gate.json`]);
+        if (txt) { try { if (JSON.parse(txt).model === 'single-trunk') return `origin/${t}`; } catch { /* malformed marker: ignore */ } }
+    }
+    return null;
+}
 function trunkRef(root) {
+    const marked = singleTrunkMarker(root);
+    if (marked && tryGit(root, ['rev-parse', '--verify', '-q', `${marked}^{commit}`]) !== null) return marked;
     const head = tryGit(root, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']);
     const m = head && head.match(/^refs\/remotes\/(origin\/[\w.\/-]+)$/);
     if (m && tryGit(root, ['rev-parse', '--verify', '-q', `${m[1]}^{commit}`]) !== null) return m[1];
@@ -158,6 +170,8 @@ function markerState(root, wtPath, head) {
 function squashLanded(wtPath, trunk, branch, head) {
     const t = tryGit(wtPath, ['merge-tree', '--write-tree', trunk, head]);
     if (t && t === tryGit(wtPath, ['rev-parse', `${trunk}^{tree}`])) return true;
+    const cherry = tryGit(wtPath, ['cherry', trunk, head]); // every commit's patch already in trunk: all '-'
+    if (cherry && !/^\+/m.test(cherry)) return true;
     if (branch === '(detached)') return false;
     try {
         // Only a PR INTO the trunk counts, and its merge commit must be in the trunk: a PR merged into develop or

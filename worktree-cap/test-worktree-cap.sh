@@ -196,5 +196,23 @@ HOME="$H" node "$D/install.js" --codex >/dev/null
 HOME="$H" node "$D/install.js" --uninstall --project "$T/proj" --anvil "$T/proj" >/dev/null
 ! grep -q worktree-cap "$H/.codex/rules/default.rules" "$T/proj/AGENTS.md" "$T/proj/.anvil/CONTRACTS.md" "$H/.claude/settings.json"; ok $? "uninstall removes everything"
 
+# ── ude#2743: trunk per repo (marker > origin/HEAD > main > develop) and git-cherry landing ──
+trunk() { node -e 'process.stdout.write(require(process.argv[1]).trunkRef(process.argv[2])||"")' "$D/lib.js" "$1"; }
+newrepo tr1; R1="$T/tr1"; git -C "$R1" push -q origin main:develop 2>/dev/null; git -C "$R1" fetch -q
+eq "$(trunk "$R1")" "origin/main" "no origin/HEAD, both main and develop exist => main (not develop)"
+newrepo tr2; R2="$T/tr2"; git -C "$R2" push -q origin main:develop 2>/dev/null
+echo '{"model":"single-trunk"}' > "$R2/.reconcile-gate.json"; git -C "$R2" add .reconcile-gate.json; git -C "$R2" commit -q -m marker; git -C "$R2" push -q origin main; git -C "$R2" fetch -q
+git -C "$R2" remote set-head origin develop >/dev/null
+eq "$(trunk "$R2")" "origin/main" ".reconcile-gate.json single-trunk marker beats an origin/HEAD that points at develop"
+newrepo tr3; R3="$T/tr3"; git -C "$R3" push -q origin main:develop 2>/dev/null; git -C "$R3" fetch -q; git -C "$R3" remote set-head origin develop >/dev/null
+eq "$(trunk "$R3")" "origin/develop" "no marker: the repo's own default branch (origin/HEAD) wins, so a develop repo stays develop"
+newrepo tr4; R4="$T/tr4"; echo 9 > "$R4/.worktree-cap"; git -C "$R4" remote set-head origin main >/dev/null 2>&1
+git -C "$R4" worktree add -q -b ch "$R4/.worktrees/ch" origin/main; echo c > "$R4/.worktrees/ch/g"; git -C "$R4/.worktrees/ch" add g; git -C "$R4/.worktrees/ch" commit -q -m "feat ch"
+cnt4() { node "$D/cli.js" check "$R4" --json 2>/dev/null | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(j.unlanded.map(w=>w.branch).sort().join(","))'; }
+eq "$(cnt4)" "ch" "unmerged branch is unlanded"
+git -C "$R4" cherry-pick "$(git -C "$R4/.worktrees/ch" rev-parse HEAD)" 2>/dev/null || git -C "$R4" -c core.editor=true cherry-pick --continue >/dev/null
+echo more >> "$R4/g"; git -C "$R4" commit -qam "main edits the same file after"; git -C "$R4" push -q origin main; git -C "$R4" fetch -q
+eq "$(cnt4)" "" "patch already in trunk (git cherry all '-') although main later edited it => landed"
+
 echo "$((n-fails))/$n worktree-cap checks passed"
 exit $((fails>0))
