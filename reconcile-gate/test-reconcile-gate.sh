@@ -191,7 +191,7 @@ for W in "command gh pr create" "env FOO=1 gh pr create" "env -C $UM gh pr creat
   HOOK_CWD="$MK" assert_decision "wrapper [$W]: refused" "deny" "Bash" "$CMD"
 done
 HOOK_CWD="$MK" assert_decision "plain gh pr create still allowed (marked cwd)" "allow" "Bash" "gh pr create $FEATR"
-HOOK_CWD="$MK" assert_decision "wrapper + --force-anyway: allowed (explicit bypass)" "allow" "Bash" "env X=1 gh pr create $FEATR --force-anyway"
+HOOK_CWD="$MK" assert_decision "wrapper + --force-anyway: refused (bypass only inside plain gh pr create)" "deny" "Bash" "env X=1 gh pr create $FEATR --force-anyway"
 export GH_FAKE_ALIASES=$'ship:\tpr create\nco:\tpr checkout'
 HOOK_CWD="$MK" assert_decision "gh alias expanding to pr create: refused"    "deny"  "Bash" "gh ship $FEATR"
 HOOK_CWD="$MK" assert_decision "unrelated gh alias: allowed"                 "allow" "Bash" "gh co 5"
@@ -227,7 +227,73 @@ unset GH_FAKE_ALIASES
 HOOK_CWD="$MK" assert_decision "gh pr view 1 allowed"                              "allow" "Bash" "gh pr view 1"
 HOOK_CWD="$MK" assert_decision "gh pr list allowed"                                "allow" "Bash" "gh pr list --state open"
 HOOK_CWD="$MK" assert_decision "gh -R o/r pr checks 3 allowed"                     "allow" "Bash" "gh -R o/r pr checks 3"
-HOOK_CWD="$MK" assert_decision "gh issue comment mentioning pr allowed"            "allow" "Bash" "gh issue comment 5 --body pr"
+HOOK_CWD="$MK" assert_decision "gh issue comment, pr only in prose flag value: allowed" "allow" "Bash" "gh issue comment 5 --body pr"
+
+echo
+echo "─── issue #64 review 5: ONE rule for gh + pr (single plain command) ─"
+for W in "xargs gh pr create" "nohup gh pr create" "time gh pr create" "exec gh pr create" "bash -xc 'gh pr create" "bash -lc 'gh pr create"; do
+  CMD="$W $FEATR"; [ "${W#bash}" != "$W" ] && CMD="$CMD'"
+  HOOK_CWD="$MK" assert_decision "wrapper [$W]: refused" "deny" "Bash" "$CMD"
+done
+HOOK_CWD="$MK" assert_decision 'gh $SUB create: refused'                       "deny"  "Bash" 'SUB=pr; gh $SUB create --base main --head feat/x'
+HOOK_CWD="$MK" assert_decision 'gh $SUB create (no assignment): refused'       "deny"  "Bash" 'gh $SUB create --base main --head feat/x'
+HOOK_CWD="$MK" assert_decision "gh pr create; echo (chained): refused"          "deny"  "Bash" "gh pr create $FEATR; echo done"
+HOOK_CWD="$MK" assert_decision "gh pr view 1 && echo: refused (chained)"        "deny"  "Bash" "gh pr view 1 && echo ok"
+HOOK_CWD="$MK" assert_decision "gh pr view 1 | cat: refused (piped)"            "deny"  "Bash" "gh pr view 1 | cat"
+HOOK_CWD="$MK" assert_decision "gh pr view \$(x): refused (substitution)"        "deny"  "Bash" 'gh pr view $(echo 1)'
+HOOK_CWD="$MK" assert_decision "heredoc into bash with gh pr: refused"          "deny"  "Bash" $'bash <<\'EOF\'\ngh pr create --base main --head feat/x\nEOF'
+HOOK_CWD="$MK" assert_decision "quoted heredoc prose for cat: allowed"          "allow" "Bash" $'git commit -m "$(cat <<\'EOF\'\nsee gh pr create docs\nEOF\n)"'
+export GH_FAKE_ALIASES=$'mrg:\tpr merge --admin\nship:\tpr new'
+HOOK_CWD="$MK" assert_decision "alias -> pr merge: refused"                      "deny"  "Bash" "gh mrg 5"
+HOOK_CWD="$MK" assert_decision "alias -> pr new: refused"                        "deny"  "Bash" "gh ship"
+unset GH_FAKE_ALIASES
+HOOK_CWD="$MK" assert_decision "gh pr merge --admin=true: refused"              "deny"  "Bash" "gh pr merge 5 --admin=true"
+HOOK_CWD="$MK" assert_decision "gh pr merge --squash allowed"                    "allow" "Bash" "gh pr merge 5 --squash"
+HOOK_CWD="$OFFGIT" assert_decision "cd /abs && gh pr create -R marked: allowed"  "allow" "Bash" "cd $MK && gh pr create -R marked/repo $FEATR"
+
+echo
+echo "─── issue #64 review 5: reviewer probe table (from marked cwd) ─"
+while IFS= read -r row; do
+  exp="${row%%@@*}"; cmd="${row#*@@}"; cmd="${cmd//FFF/$FEATR}"
+  HOOK_CWD="$MK" assert_decision "probe [$exp] ${cmd:0:48}" "$exp" "Bash" "$cmd"
+done <<'TABLE'
+deny@@xargs gh pr create FFF
+deny@@time gh pr create FFF
+deny@@nohup gh pr create FFF
+deny@@watch gh pr create FFF
+deny@@find . -maxdepth 0 -exec gh pr create FFF \;
+deny@@if true; then gh pr create FFF; fi
+deny@@! gh pr create FFF
+deny@@{ gh pr create FFF; }
+deny@@(gh pr create FFF)
+deny@@while true; do gh pr create FFF; done
+deny@@true && gh pr create FFF
+deny@@bash -lc 'gh pr create FFF'
+deny@@sh -ec 'gh pr create FFF'
+deny@@zsh -c 'gh pr create FFF'
+deny@@bash -c "gh pr create FFF"
+deny@@echo --force-anyway; env gh pr create FFF
+deny@@git -c alias.x='!gh pr create FFF' x
+allow@@echo gh pr create FFF
+deny@@GH=1 gh pr create FFF
+deny@@python3 -c "import os;os.system('gh pr create FFF')"
+deny@@gh pr merge 1 --admin
+deny@@gh pr merge 1 --admin=true
+deny@@gh pr merge 1 '--admin'
+deny@@gh pr merge --admin 1
+deny@@env gh pr merge 1 --admin
+deny@@gh -R o/r pr merge 1 --admin
+deny@@gh pr merge 1 --admin --force-anyway
+deny@@echo a; gh pr merge 1 --admin
+deny@@git push origin main
+allow@@gh api repos/o/r/pulls -f base=main -f head=feat/x -f title=t
+allow@@gh pr  create FFF
+allow@@gh 'pr' 'create' FFF
+allow@@gh pr cr\eate FFF
+allow@@gh pr merge 1 --squash
+deny@@git commit -m "$(gh pr create FFF)"
+allow@@git commit -m "see gh pr create docs"
+TABLE
 
 echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"

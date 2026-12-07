@@ -632,6 +632,7 @@ function prCreateDenyReason(args, seg, cwd) {
 
 // ── Main ─────────────────────────────────────────────────────
 
+const ABS_CD = /^\s*cd\s+(\/[^\s;&|(){}`$'"\\<>]*)\s*&&([\s\S]*)$/;
 // Read-only/safe `gh pr` subcommands (merge --admin is hard-denied separately); create/new are gated.
 const PR_SAFE = new Set(['view', 'list', 'checks', 'diff', 'status', 'comment', 'edit', 'ready', 'close', 'reopen',
     'review', 'checkout', 'merge']);
@@ -653,31 +654,69 @@ function aliasDenial(words) {
         const m = /^([^:\s]+):\s*(.*)$/.exec(line);
         if (!m || !words.includes(m[1])) continue;
         const exp = m[2].trim().split(/\s+/);
-        const ok = !m[2].trim().startsWith('!') && GH_BUILTINS.has(exp[0]) && (exp[0] !== 'pr' || PR_SAFE.has(exp[1]));
+        const ok = !m[2].trim().startsWith('!') && GH_BUILTINS.has(exp[0]) && (exp[0] !== 'pr' || (PR_SAFE.has(exp[1]) && exp[1] !== 'merge'));
         if (!ok) return DIRECT(`gh alias '${m[1]}' is a shell alias or can reach pr create`);
     }
     return null;
 }
 
-function prAllowlistDenial(segTokens) {
+// Quoted-delimiter heredoc bodies are inert data: drop them (so commit/PR body prose is not a command).
+// A body fed to a shell/eval/xargs is code: report it when it mentions gh and pr.
+function stripQuotedHereDocs(cmd) {
+    const out = [];
+    let end = null, shellBody = false, shellFed = false, body = [];
+    const flush = () => { if (shellFed && /\bgh\b/.test(body.join('\n')) && /\bpr\b/.test(body.join('\n'))) shellBody = true; body = []; };
+    for (const line of cmd.split('\n')) {
+        if (end !== null) {
+            if (line.trim() === end) { flush(); end = null; out.push(line); } else body.push(line);
+            continue;
+        }
+        out.push(line);
+        const m = /<<-?[ \t]*(['"])(\w+)\1/.exec(line);
+        if (m) { end = m[2]; shellFed = /\b((ba|z|da|k)?sh|eval|source|xargs)\b/.test(line.slice(0, m.index)); }
+    }
+    return { text: out.join('\n'), shellBody };
+}
+
+// Values of these flags are prose (commit/PR/issue text), not commands, unless they substitute (`$(`/backtick).
+const PROSE_FLAGS = new Set(['-m', '--message', '-b', '--body', '-t', '--title', '-n', '--notes', '--description']);
+
+// ONE rule: a command involving `gh` and `pr` must be exactly one plain simple command
+// `gh [-R x] pr <safe-sub|create|new>` (optionally behind a single absolute `cd /x &&`). Else deny.
+function prAllowlistDenial(cmd) {
+    const hd = stripQuotedHereDocs(cmd);
+    if (hd.shellBody) return DIRECT('a heredoc feeds a shell with gh pr');
+    const cd = ABS_CD.exec(hd.text);
+    const body = cd ? cd[2] : hd.text;
+    const segs = splitSegments(body).map((tk) => tk.map((t) => t.replace(/\\/g, '')));
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
+    // words of every token (split on shell punctuation), minus prose-flag values: `(gh`, `alias.x=!gh pr ..`,
+    // `python -c "os.system('gh pr ..')"` all expose their gh/pr words here.
+    let sawGh = false, sawPr = false;
     const words = [];
-    for (const w of segTokens) {
-        // bash -c '...gh pr...' / eval: the command hides in one token
-        if ((w.includes('-c') || w[0] === 'eval') && w.some((t) => /(^|[\s/])gh\s/.test(t) && /\bpr\b/.test(t))) return DIRECT('wrapped gh pr command');
-        const i = w.findIndex(isGh);
-        if (i < 0) continue;
-        // gh must sit in command position (wrapper words/assignments/flags/paths before it); prose is not a command
-        const lead = w.slice(0, i).every((t) => /^(command|builtin|exec|env|sudo|doas|nohup|time|nice|xargs|stdbuf|timeout)$|^[A-Za-z_]\w*=|^-|^\/|^\d+$/.test(t));
-        if (!lead) continue;
-        const seg = normalize(w);
-        if (!seg || seg.prog !== 'gh') { if (w.slice(i + 1).includes('pr')) return DIRECT('wrapped gh pr command'); continue; }
-        const [a0, a1] = seg.args;
-        if (a0 === 'pr') {
-            if (!PR_SAFE.has(a1) && !PR_CREATE.has(a1)) return DIRECT(`gh pr ${a1 || ''} is not an allowed form`);
-        } else if (a0 && a0.startsWith('-') && seg.args.includes('pr')) {
-            return DIRECT('flags before the gh pr subcommand');
-        } else if (a0 && !a0.startsWith('-') && !GH_BUILTINS.has(a0)) words.push(a0);
+    for (const w of segs) {
+        w.forEach((t, i) => {
+            if ((PROSE_FLAGS.has(w[i - 1]) || (i > 0 && (w[0] === 'echo' || w[0] === 'printf'))) && !/\$\(|`/.test(t)) return;
+            const x = t.split(/[\s=!;&|()`{}'"]+/).filter(Boolean);
+            if (x.some(isGh)) sawGh = true;
+            if (x.includes('pr')) sawPr = true;
+            if (!isGh(t)) return;
+            const a0 = (normalize(w.slice(i)) || { args: [] }).args[0];
+            if (a0 && /[$`]/.test(a0)) sawGh = sawPr = true; // `gh $SUB create`
+            else if (a0 && !a0.startsWith('-') && !GH_BUILTINS.has(a0)) words.push(a0);
+        });
+    }
+    const involved = sawGh && sawPr;
+    if (involved) {
+        const unquoted = body.replace(/'[^']*'|"[^"]*"/g, '""');
+        if (/[;&|\n`]/.test(unquoted) || /\$\(|`/.test(body) || segs.length !== 1) return DIRECT('chained or substituted command');
+        const w = segs[0];
+        if (w[0] !== 'gh') return DIRECT('wrapper, assignment or non-gh command');
+        const n = normalize(w);
+        const pi = w.indexOf('pr');
+        if (!n || n.args[0] !== 'pr' || pi < 0 || w.slice(0, pi + 2).some((t) => /[$`]/.test(t))) return DIRECT('gh pr must follow gh [-R x] directly');
+        const sub = n.args[1];
+        if (!PR_SAFE.has(sub) && !PR_CREATE.has(sub)) return DIRECT(`gh pr ${sub || ''} is not an allowed form`);
     }
     return words.length ? aliasDenial(words) : null;
 }
@@ -699,7 +738,7 @@ function main() {
     const tokDirs = segTokens.reduce((n, tk) => n + tk.filter((t) => /^(cd|pushd|popd|chdir)$/.test(plain(t))).length, 0);
     let cwd = input.cwd, cdBad = false;
     if (rawDirs || tokDirs) {
-        const m = /^\s*cd\s+(\/[^\s;&|(){}`$'"\\<>]*)\s*&&([\s\S]*)$/.exec(cmd);
+        const m = ABS_CD.exec(cmd);
         if (rawDirs === 1 && tokDirs === 1 && m && cwd && !/[(){}`|]|\$\(|(^|[^&])&([^&]|$)/.test(m[2])) cwd = path.resolve(cwd, m[1]);
         else cdBad = true;
     }
@@ -715,8 +754,9 @@ function main() {
     const isPrCreate = (g) => g.prog === 'gh' && g.args[0] === 'pr' && (g.args[1] === 'create' || g.args[1] === 'new');
     // ALLOWLIST for anything involving `gh ... pr`: only plain `gh [-R x] pr <safe-sub>` or the one
     // gated create/new form. Wrappers, aliases, flags before the subcommand, unknown subcommands: deny.
-    if (!cmd.includes(BYPASS_FLAG)) {
-        const why = prAllowlistDenial(segTokens);
+    // --force-anyway is honoured only inside a plain `gh pr create` (prCreateDenyReason), never here.
+    {
+        const why = prAllowlistDenial(cmd);
         if (why) return deny(why);
     }
 

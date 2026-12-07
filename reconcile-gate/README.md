@@ -78,7 +78,7 @@ After install, restart Claude Code to activate.
 ./reconcile-gate/test-reconcile-gate.sh
 ```
 
-Runs 178 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
+Runs 233 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
 
 ## Decision matrix
 
@@ -97,3 +97,9 @@ Runs 178 cases covering allow/deny paths, the per-project override, the single-t
 | `gh pr list`, `gh pr view`, etc. | allow |
 | `mygh pr create …`, `echo …`, etc. | allow |
 | Anything not a `Bash` tool call | allow |
+
+### gh+pr allowlist and known limits
+
+Any command containing gh and pr (after quote/backslash stripping, ignoring prose flag values and echo args) must be exactly one plain `gh [-R x] pr SUB` (optionally behind a single absolute `cd /x &&`). SUB is a safe subcommand or create/new (marker-gated). Chains, wrappers, subshells, aliases to pr create/new/merge or `!` shell aliases, and a heredoc feeding a shell are denied. `--force-anyway` is honoured only as an argument of a plain create, and never skips the `--admin` deny.
+
+Known limit: `gh api repos/o/r/pulls` (PR creation through the API) is not gated.
