@@ -23,7 +23,8 @@ FAIL=0
 # URL to name the same owner/repo. Stub gh: GH_FAKE=fail => exit 1;
 # GH_FAKE_REPO overrides the answer (default o/r).
 STUB="$(mktemp -d)"
-printf '#!/bin/sh\n[ "$GH_FAKE" = fail ] && exit 1\necho "${GH_FAKE_REPO:-o/r}"\n' > "$STUB/gh"
+# `gh api repos/O/R/contents/...` => file $GH_API_DIR/O__R (the remote marker), else exit 1.
+printf '#!/bin/sh\n[ "$GH_FAKE" = fail ] && exit 1\nif [ "$1" = api ]; then for a; do p=$a; done; p=${p#repos/}; f="$GH_API_DIR/$(echo "${p%%/contents*}" | tr / _)"; [ -f "$f" ] && cat "$f" || exit 1; exit 0; fi\necho "${GH_FAKE_REPO:-o/r}"\n' > "$STUB/gh"
 chmod +x "$STUB/gh"
 export PATH="$STUB:$PATH"
 ORIGURL="https://github.com/o/r.git"
@@ -132,11 +133,34 @@ HOOK_CWD="$NOGIT" assert_decision "non-git dir w/ config: ignored" "deny" "Bash"
 unset HOOK_CWD
 
 echo
+echo "─── issue #64: gate target = -R, else cwd of the command (incl. leading cd) ─"
+GHAPI="$(mktemp -d)"; export GH_API_DIR="$GHAPI"
+echo '{"model":"single-trunk"}' > "$GHAPI/marked_repo"
+echo '{"allowed":[{"base":"dev","head":"*"}]}' > "$GHAPI/unmarked_repo"   # config but no single-trunk
+OFFGIT="$(mktemp -d)"
+FEATR="--base main --head feat/x"
+HOOK_CWD="$OFFGIT" assert_decision "-R marked repo from non-git cwd: allowed"    "allow" "Bash" "gh pr create -R marked/repo $FEATR"
+HOOK_CWD="$NOGIT"  assert_decision "--repo= marked repo from unrelated cwd: allowed" "allow" "Bash" "gh pr create --repo=marked/repo $FEATR"
+HOOK_CWD="$PROJ"   assert_decision "-R marked repo from OTHER git repo: allowed" "allow" "Bash" "gh pr create -R marked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R unmarked repo: refused"                   "deny"  "Bash" "gh pr create -R unmarked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R repo with no marker/unreachable: refused" "deny"  "Bash" "gh pr create -R nomarker/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R unparsable target: refused"               "deny"  "Bash" "gh pr create -R 'a b' $FEATR"
+GH_FAKE=fail HOOK_CWD="$OFFGIT" assert_decision "-R marked but gh fails: refused" "deny" "Bash" "gh pr create -R marked/repo $FEATR"
+MKO="$(mktemp -d)"; MK="$(mktemp -d)"; git init -q --bare -b main "$MKO"
+M="git -C $MK -c user.email=t@t -c user.name=t"
+$M init -q -b main && link_origin "$MK" "$MKO" && echo '{"model":"single-trunk"}' > "$MK/.reconcile-gate.json" \
+    && $M add . && $M commit -qm marker && $M push -q origin main && $M fetch -q origin
+HOOK_CWD="$OFFGIT" assert_decision "cd <marked> && gh pr create: allowed"        "allow" "Bash" "cd $MK && gh pr create $FEATR"
+HOOK_CWD="$MK"     assert_decision "cd <unmarked> && gh pr create: refused"      "deny"  "Bash" "cd $PROJ && gh pr create $FEATR"
+HOOK_CWD="$MK"     assert_decision "cd <non-git> && gh pr create: refused"       "deny"  "Bash" "cd $OFFGIT && gh pr create $FEATR"
+HOOK_CWD="$MK"     assert_decision "cd \$VAR && gh pr create: refused (unknown)" "deny"  "Bash" "cd \$VAR && gh pr create $FEATR"
+
+echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"
 # Absence of dev/develop must NEVER imply single-trunk (offline, shallow clone,
 # forged refs all look like "no dev"). Only the committed marker opts in.
 ST="$(mktemp -d)"; STO="$(mktemp -d)"; SH="$(mktemp -d)"
-trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB"' EXIT
+trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB" "$GHAPI" "$OFFGIT" "$MK" "$MKO"' EXIT
 git init -q --bare -b main "$STO"
 S="git -C $ST -c user.email=t@t -c user.name=t"
 $S init -q -b main && link_origin "$ST" "$STO" && echo x > "$ST/f" && $S add f && $S commit -qm init && $S push -q origin main && $S fetch -q origin

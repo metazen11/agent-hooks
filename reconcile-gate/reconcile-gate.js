@@ -57,12 +57,12 @@
  *
  * Known limits (accidental-misuse threat model): not a shell parser. Not
  * understood: `bash -c "..."`, `$(...)`, backticks, wrappers (`env`, `sudo`),
- * aliases. `cd` targets and relative `-C` paths are NOT followed for repo
- * state: branch/upstream/origin checks use the hook's cwd (or an absolute
- * `-C`), not the directory the chained command moves to.
+ * aliases. `cd X &&` IS followed for `gh pr create` (marker/origin read from
+ * X); push checks still use the hook's cwd (or an absolute `-C`).
  */
 
 const fs = require('fs');
+const path = require('path');
 const { execFileSync } = require('child_process');
 
 // ── Constants ────────────────────────────────────────────────
@@ -442,6 +442,26 @@ function originIsGhTarget(root, repoFlag) {
     } catch (e) { return false; }
 }
 
+// Parse a trusted config blob into { pairs, singleTrunk } or { error } (fail closed).
+function applyConfig(raw, where, pairs) {
+    let singleTrunk = false;
+    let cfg;
+    try { cfg = JSON.parse(raw); } catch (e) { return { error: `${where} is not valid JSON (${e.message})` }; }
+    if (!cfg || typeof cfg !== 'object') return { error: `${where} must be a JSON object` };
+    const hasModel = cfg.model !== undefined;
+    if (hasModel && cfg.model !== SINGLE_TRUNK) {
+        return { error: `${where}: "model" must be "${SINGLE_TRUNK}" (got ${JSON.stringify(cfg.model)})` };
+    }
+    const allowed = cfg.allowed === undefined && hasModel ? [] : cfg.allowed;
+    const ok = Array.isArray(allowed) && allowed.every(
+        (p) => p && typeof p.base === 'string' && p.base && typeof p.head === 'string' && p.head && p.base !== ANY);
+    if (!ok) return { error: `${where}: "allowed" must be an array of {base, head} non-empty strings (base may not be "*")` };
+    if (hasModel) for (const b of PROD_TRUNKS) pairs.push({ base: b, head: ANY });
+    pairs.push(...allowed);
+    singleTrunk = hasModel || allowed.some((p) => PROD_TRUNKS.has(p.base) && p.head === ANY);
+    return { pairs, singleTrunk };
+}
+
 /**
  * The allowed (base, head) pairs. The default is ALWAYS two-trunk (production
  * trunks × integration trunks). Single-trunk is a POSITIVE opt-in: the
@@ -457,14 +477,28 @@ function originIsGhTarget(root, repoFlag) {
  * (`--repo`). Fails closed: a config that exists but is unparsable or
  * mistyped returns { error } rather than reverting to the defaults.
  */
+function remoteRules(repoFlag, pairs) {
+    const m = /^(?:https?:\/\/github\.com\/|github\.com\/)?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(String(repoFlag).trim());
+    if (!m) return { pairs, singleTrunk: false };
+    let raw;
+    try {
+        raw = execFileSync('gh', ['api', '-H', 'Accept: application/vnd.github.raw',
+            `repos/${m[1]}/contents/${PROJECT_CONFIG}?ref=main`],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GH_TIMEOUT_MS });
+    } catch (e) { return { pairs, singleTrunk: false }; } // no marker / unreachable: two-trunk
+    return applyConfig(raw, `${PROJECT_CONFIG} @ ${m[1]}:main`, pairs);
+}
+
 function resolveRules(cwd, repoFlag) {
     const pairs = [];
     let singleTrunk = false;
     for (const b of PROD_TRUNKS) for (const h of INTEGRATION_TRUNKS) pairs.push({ base: b, head: h });
-    if (!cwd) return { pairs, singleTrunk };
-
-    let root;
-    try { root = git(cwd, 'rev-parse', '--show-toplevel').trim(); } catch (e) { return { pairs, singleTrunk }; }
+    let root = null;
+    if (cwd) { try { root = git(cwd, 'rev-parse', '--show-toplevel').trim(); } catch (e) { /* not a git dir */ } }
+    // -R/--repo names the target. When it is not this checkout's origin (or there
+    // is no checkout) the marker is read from the target's origin/main on GitHub.
+    if (repoFlag && !(root && originIsGhTarget(root, repoFlag))) return remoteRules(repoFlag, pairs);
+    if (!root) return { pairs, singleTrunk };
 
     // Per candidate trunk: resolve the fully-qualified tracking ref to a sha
     // ONCE, confirm it equals what the real remote holds (refs/remotes/* is
@@ -494,22 +528,7 @@ function resolveRules(cwd, repoFlag) {
     // agent controls; only trust config when origin names the repo gh targets.
     if (!originIsGhTarget(root, repoFlag)) return { pairs, singleTrunk };
 
-    const where = `${PROJECT_CONFIG} @ ${ref}`;
-    let cfg;
-    try { cfg = JSON.parse(raw); } catch (e) { return { error: `${where} is not valid JSON (${e.message})` }; }
-    if (!cfg || typeof cfg !== 'object') return { error: `${where} must be a JSON object` };
-    const hasModel = cfg.model !== undefined;
-    if (hasModel && cfg.model !== SINGLE_TRUNK) {
-        return { error: `${where}: "model" must be "${SINGLE_TRUNK}" (got ${JSON.stringify(cfg.model)})` };
-    }
-    const allowed = cfg.allowed === undefined && hasModel ? [] : cfg.allowed;
-    const ok = Array.isArray(allowed) && allowed.every(
-        (p) => p && typeof p.base === 'string' && p.base && typeof p.head === 'string' && p.head && p.base !== ANY);
-    if (!ok) return { error: `${where}: "allowed" must be an array of {base, head} non-empty strings (base may not be "*")` };
-    if (hasModel) for (const b of PROD_TRUNKS) pairs.push({ base: b, head: ANY });
-    pairs.push(...allowed);
-    singleTrunk = hasModel || allowed.some((p) => PROD_TRUNKS.has(p.base) && p.head === ANY);
-    return { pairs, singleTrunk };
+    return applyConfig(raw, `${PROJECT_CONFIG} @ ${ref}`, pairs);
 }
 
 // Why a `git push` must be denied, or null. `rest` = args after `push`.
@@ -592,7 +611,18 @@ function main() {
     if (input.tool_name !== 'Bash') return allow();
 
     // Every segment of a chained command is inspected (`cd x && gh pr merge --admin`).
-    const segs = splitSegments(toolInput.command || '').map(normalize).filter(Boolean);
+    // Track a chained `cd X` so repo state is read from where the command runs.
+    let cwd = input.cwd;
+    const segs = [];
+    for (const tokens of splitSegments(toolInput.command || '')) {
+        if (tokens[0] === 'cd') {
+            // unresolvable target (`cd`, `cd -`, `~`, `$VAR`): unknown cwd => fail closed
+            cwd = tokens[1] && cwd && !/^[-~$]/.test(tokens[1]) ? path.resolve(cwd, tokens[1]) : null;
+            continue;
+        }
+        const seg = normalize(tokens);
+        if (seg) { seg.cwd = cwd; segs.push(seg); }
+    }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.
     for (const seg of segs) {
@@ -608,7 +638,7 @@ function main() {
     }
     for (const seg of segs) {
         if (seg.prog === 'gh' && seg.args[0] === 'pr' && seg.args[1] === 'create') {
-            const why = prCreateDenyReason(seg.args.slice(2), seg, input.cwd);
+            const why = prCreateDenyReason(seg.args.slice(2), seg, seg.dir || seg.cwd);
             if (why) return deny(why);
         }
     }

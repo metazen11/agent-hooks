@@ -89,7 +89,7 @@ Runs 110 cases covering allow/deny paths, the per-project override, the single-t
 | `gh pr create --base=main --head=dev …` | allow |
 | `gh pr create -B main -H dev …` | allow |
 | `gh pr create --base main --head feat/x --force-anyway …` | allow (bypass) |
-| `gh pr create --base main --head feat/x …` | allow only with the single-trunk marker on verified `origin/main`; otherwise **deny** |
+| `gh pr create --base main --head feat/x …` | allow only with the single-trunk marker on verified `origin/main` of the target (`-R/--repo`, read from GitHub; else the repo of the command cwd, following a leading `cd X &&`); otherwise **deny** |
 | `gh pr merge … --admin`, `git push origin main` | **deny** (always) |
 | `gh pr create --base feat/x --head dev …` | **deny** |
 | `gh pr create --base main …` (no head) | **deny** |
