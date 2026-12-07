@@ -192,13 +192,16 @@ function squashLanded(wtPath, trunk, branch, head) {
  * cannot prove landed => unlanded (fail closed).
  */
 /**
- * The merge queue's own permanent checkouts are infrastructure, not work: a DETACHED worktree carrying the queue's
- * owner marker in its git dir (merge-queue), or detached exactly at the trunk tip (queue-runner, the drainer's checkout).
+ * The merge queue's two permanent checkouts are infrastructure, not work. Exempt ONLY by what git can prove, never by a
+ * marker the worktree's owner could write: the realpath is exactly <repo>/.claude/worktrees/{merge-queue,queue-runner}
+ * (the caller also requires detached HEAD and that HEAD is landed, so there is nothing to lose).
  */
-function queueOwned(p, head, trunk) {
-    const gd = tryGit(p, ['rev-parse', '--absolute-git-dir']);
-    try { if (gd && fs.lstatSync(path.join(gd, 'merge-queue-owner')).isFile()) return true; } catch { /* no marker */ }
-    return !!trunk && head === tryGit(p, ['rev-parse', `${trunk}^{commit}`]);
+function isQueuePath(root, p) {
+    try {
+        const base = path.join(fs.realpathSync(root), '.claude', 'worktrees');
+        const real = fs.realpathSync(p);
+        return real === path.join(base, 'merge-queue') || real === path.join(base, 'queue-runner');
+    } catch { return false; }
 }
 
 function scan(root, now = Math.floor(Date.now() / 1000)) {
@@ -214,13 +217,14 @@ function scan(root, now = Math.floor(Date.now() / 1000)) {
             result.unlanded.push({ path: p, branch, ahead: NaN, age: 0, hold: null, ready: false, staleMarker: false });
             continue;
         }
-        if (branch === '(detached)' && queueOwned(p, head, trunk)) continue;
         const num = (v) => (v !== null && /^\d+$/.test(v) ? Number(v) : NaN);
         // null git output must stay NaN: Number(null) === 0 would read as "landed".
         const ahead = trunk ? num(tryGit(p, ['rev-list', '--count', `${trunk}..HEAD`])) : NaN;
         const ts = num(tryGit(p, ['log', '-1', '--format=%ct']));
         const wt = { path: p, branch, ahead, age: now - ts, ...markerState(root, p, head) };
-        if (ahead !== 0 && !(ahead > 0 && squashLanded(p, trunk, branch, head))) result.unlanded.push(wt);
+        const landed = ahead === 0 || (ahead > 0 && squashLanded(p, trunk, branch, head));
+        if (landed && branch === '(detached)' && isQueuePath(root, p)) continue; // the queue's own checkout: not prunable either
+        if (!landed) result.unlanded.push(wt);
         else if (Number.isFinite(wt.age) && wt.age >= PRUNABLE_DAYS * 86400) result.prunable.push(wt);
     }
     return result;
