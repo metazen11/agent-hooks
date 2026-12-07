@@ -156,11 +156,35 @@ HOOK_CWD="$MK"     assert_decision "cd <non-git> && gh pr create: refused"      
 HOOK_CWD="$MK"     assert_decision "cd \$VAR && gh pr create: refused (unknown)" "deny"  "Bash" "cd \$VAR && gh pr create $FEATR"
 
 echo
+echo "─── issue #64 review: bypasses must be refused (fail closed) ─"
+UMO="$(mktemp -d)"; UM="$(mktemp -d)"; git init -q --bare -b main "$UMO"
+U="git -C $UM -c user.email=t@t -c user.name=t"
+$U init -q -b main && link_origin "$UM" "$UMO" && echo x > "$UM/f" && $U add f && $U commit -qm init && $U push -q origin main && $U fetch -q origin
+HOOK_CWD="$MK" assert_decision "(cd <unmarked> && gh pr create): refused"      "deny" "Bash" "(cd $UM && gh pr create $FEATR)"
+HOOK_CWD="$MK" assert_decision "{ cd <unmarked>; gh pr create; }: refused"     "deny" "Bash" "true && { cd $UM; gh pr create $FEATR; }"
+HOOK_CWD="$UM" assert_decision "cd <marked> | cat; gh pr create: refused"      "deny" "Bash" "cd $MK | cat; gh pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "cd <marked> & gh pr create: refused"           "deny" "Bash" "cd $MK & gh pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "cd <marked> || gh pr create: refused"          "deny" "Bash" "cd $MK || gh pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "two cds: refused"                              "deny" "Bash" "cd $MK && cd $UM && gh pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "cd <marked> && gh pr create (exact form): ok"  "allow" "Bash" "cd $MK && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "GH_REPO=unmarked/r gh pr create: refused"      "deny" "Bash" "GH_REPO=unmarked/repo gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "export GH_REPO=...; gh pr create: refused"     "deny" "Bash" "export GH_REPO=unmarked/repo; gh pr create $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "GH_HOST=evil.com gh pr create -R marked: refused" "deny" "Bash" "GH_HOST=evil.com gh pr create -R marked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "GH_ENTERPRISE_TOKEN set in cmd: refused"   "deny" "Bash" "GH_ENTERPRISE_TOKEN=x gh pr create -R marked/repo $FEATR"
+GH_HOST=evil.com HOOK_CWD="$OFFGIT" assert_decision "hook env GH_HOST=evil.com: refused" "deny" "Bash" "gh pr create -R marked/repo $FEATR"
+GH_REPO=unmarked/repo HOOK_CWD="$MK" assert_decision "hook env GH_REPO=other: refused" "deny" "Bash" "gh pr create $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "gh -R marked pr create -R unmarked: refused" "deny" "Bash" "gh -R marked/repo pr create -R unmarked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "gh pr create -R marked -R unmarked: refused" "deny" "Bash" "gh pr create -R marked/repo --repo=unmarked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R marked -R marked (same): allowed"        "allow" "Bash" "gh -R marked/repo pr create -R marked/repo $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R with .. segment: refused"                "deny" "Bash" "gh pr create -R marked/.. $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "-R with . segment: refused"                 "deny" "Bash" "gh pr create -R ./repo $FEATR"
+
+echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"
 # Absence of dev/develop must NEVER imply single-trunk (offline, shallow clone,
 # forged refs all look like "no dev"). Only the committed marker opts in.
 ST="$(mktemp -d)"; STO="$(mktemp -d)"; SH="$(mktemp -d)"
-trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB" "$GHAPI" "$OFFGIT" "$MK" "$MKO"' EXIT
+trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB" "$GHAPI" "$OFFGIT" "$MK" "$MKO" "$UM" "$UMO"' EXIT
 git init -q --bare -b main "$STO"
 S="git -C $ST -c user.email=t@t -c user.name=t"
 $S init -q -b main && link_origin "$ST" "$STO" && echo x > "$ST/f" && $S add f && $S commit -qm init && $S push -q origin main && $S fetch -q origin

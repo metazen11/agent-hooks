@@ -365,7 +365,7 @@ function normalize(tokens) {
     const prog = tokens[i];
     if (prog !== 'git' && prog !== 'gh') return null;
     i++;
-    let repo, dir;
+    let repo, dir; const repos = [];
     while (i < tokens.length) {
         const t = tokens[i];
         if (prog === 'git') {
@@ -373,13 +373,13 @@ function normalize(tokens) {
             if (t === '-c' || t === '--git-dir' || t === '--work-tree' || t === '--namespace') { i += 2; continue; }
             if (t.startsWith('-')) { i++; continue; }
         } else {
-            if (t === '-R' || t === '--repo') { repo = tokens[i + 1]; i += 2; continue; }
-            if (t.startsWith('--repo=')) { repo = t.slice('--repo='.length); i++; continue; }
-            if (/^-R./.test(t)) { repo = t.slice(2); i++; continue; }
+            if (t === '-R' || t === '--repo') { repo = tokens[i + 1]; repos.push(repo); i += 2; continue; }
+            if (t.startsWith('--repo=')) { repo = t.slice('--repo='.length); repos.push(repo); i++; continue; }
+            if (/^-R./.test(t)) { repo = t.slice(2); repos.push(repo); i++; continue; }
         }
         break;
     }
-    return { prog, args: tokens.slice(i), repo, dir };
+    return { prog, args: tokens.slice(i), repo, repos, dir, assigns: tokens.slice(0, tokens.indexOf(prog)) };
 }
 
 /**
@@ -388,13 +388,13 @@ function normalize(tokens) {
  * Returns { base, head, bypass, repo } — any of which may be undefined / false.
  */
 function parseArgs(tokens) {
-    let base, head, bypass = false, repo;
+    let base, head, bypass = false, repo; const repos = [];
     for (let i = 0; i < tokens.length; i++) {
         const t = tokens[i];
         if (t === BYPASS_FLAG) bypass = true;
-        else if (t === '-R' || t === '--repo') repo = tokens[i + 1];
-        else if (t.startsWith('--repo=')) repo = t.slice('--repo='.length);
-        else if (/^-R./.test(t)) repo = t.slice(2);
+        else if (t === '-R' || t === '--repo') { repo = tokens[i + 1]; repos.push(repo); }
+        else if (t.startsWith('--repo=')) { repo = t.slice('--repo='.length); repos.push(repo); }
+        else if (/^-R./.test(t)) { repo = t.slice(2); repos.push(repo); }
         else if (t === '-B' || t === '--base') base = tokens[i + 1];
         else if (t === '-H' || t === '--head') head = tokens[i + 1];
         else if (/^-B./.test(t)) base = t.slice(2);
@@ -402,10 +402,16 @@ function parseArgs(tokens) {
         else if (t.startsWith('--base=')) base = t.slice('--base='.length);
         else if (t.startsWith('--head=')) head = t.slice('--head='.length);
     }
-    return { base, head, bypass, repo };
+    return { base, head, bypass, repo, repos };
 }
 
 // The host kills this hook at 5s; keep total git work well under that.
+// One total budget for the whole hook: the host kills it at 5s, and every
+// segment may shell out. Exhausted => child calls throw => unverifiable => deny.
+const DEADLINE = Date.now() + 4000;
+const left = (ms) => { const r = Math.min(ms, DEADLINE - Date.now()); if (r <= 0) throw new Error('reconcile-gate deadline'); return r; };
+// gh must talk to github.com and to the -R target only, never an env-chosen host/repo.
+const GH_ENV = () => { const e = { ...process.env, GH_HOST: 'github.com' }; delete e.GH_REPO; return e; };
 const GIT_TIMEOUT_MS = 500;
 const LS_REMOTE_TIMEOUT_MS = 1200;
 
@@ -413,7 +419,7 @@ function git(cwd, ...args) {
     const last = args[args.length - 1];
     const timeout = typeof last === 'number' ? args.pop() : GIT_TIMEOUT_MS;
     return execFileSync('git', ['-C', cwd, ...args], {
-        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout,
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: left(timeout),
     });
 }
 
@@ -435,7 +441,7 @@ function originIsGhTarget(root, repoFlag) {
         let target = repoFlag;
         if (!target) {
             target = execFileSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
-                { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GH_TIMEOUT_MS });
+                { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: left(GH_TIMEOUT_MS), env: GH_ENV() });
         }
         const a = ownerRepo(url), b = ownerRepo(target);
         return !!a && a === b;
@@ -479,12 +485,12 @@ function applyConfig(raw, where, pairs) {
  */
 function remoteRules(repoFlag, pairs) {
     const m = /^(?:https?:\/\/github\.com\/|github\.com\/)?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(String(repoFlag).trim());
-    if (!m) return { pairs, singleTrunk: false };
+    if (!m || m[1].split('/').some((x) => x === '.' || x === '..')) return { pairs, singleTrunk: false };
     let raw;
     try {
         raw = execFileSync('gh', ['api', '-H', 'Accept: application/vnd.github.raw',
             `repos/${m[1]}/contents/${PROJECT_CONFIG}?ref=main`],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GH_TIMEOUT_MS });
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: left(GH_TIMEOUT_MS), env: GH_ENV() });
     } catch (e) { return { pairs, singleTrunk: false }; } // no marker / unreachable: two-trunk
     return applyConfig(raw, `${PROJECT_CONFIG} @ ${m[1]}:main`, pairs);
 }
@@ -574,10 +580,26 @@ const MERGE_ADMIN = 'reconcile-gate: gh pr merge --admin overrides branch protec
     'Merge only after required checks and reviews pass, without --admin.';
 
 // Gate a `gh pr create` segment. Returns a deny reason or null.
+const GH_TARGET_ENV = /\bGH_(REPO|HOST|ENTERPRISE_TOKEN)\b/;
+
 function prCreateDenyReason(args, seg, cwd) {
-    const { base, head, bypass, repo } = parseArgs(args);
+    const { base, head, bypass, repo, repos } = parseArgs(args);
     // Explicit bypass is allowed but loud — the flag appears in transcripts.
     if (bypass) return null;
+    // Anything that can change which repo/host gh targets, or where the
+    // command runs, beyond what we resolved: refuse (fail closed).
+    const allRepos = [...seg.repos, ...repos].map((r) => String(r).toLowerCase());
+    if (new Set(allRepos).size > 1) return 'reconcile-gate: gh pr create names more than one -R/--repo target; give exactly one.';
+    if (seg.cdBad) return 'reconcile-gate: cannot verify where this gh pr create runs: use exactly `cd <literal path> && gh pr create ...` ' +
+        '(no subshell, braces, pipes, `||`, `&`, or a second cd), or pass -R owner/repo without cd.';
+    if (GH_TARGET_ENV.test(seg.cmd) || seg.assigns.some((a) => GH_TARGET_ENV.test(a))) {
+        return 'reconcile-gate: GH_REPO / GH_HOST / GH_ENTERPRISE_TOKEN in the command change the gh target; use -R owner/repo instead.';
+    }
+    const eh = process.env.GH_HOST, er = process.env.GH_REPO;
+    if ((eh && eh !== 'github.com') || (er && ownerRepo(er) !== ownerRepo(seg.repo || repo))) {
+        return 'reconcile-gate: GH_HOST/GH_REPO set in the hook environment points gh away from github.com / the -R target; unset them.';
+    }
+    if (Date.now() > DEADLINE) return 'reconcile-gate: hook time budget exhausted before the target could be verified (fail closed).';
     // Both --base and --head are required for the gate to evaluate; without
     // them `gh pr create` would prompt interactively, which an agent cannot answer.
     if (!base || !head) {
@@ -611,17 +633,20 @@ function main() {
     if (input.tool_name !== 'Bash') return allow();
 
     // Every segment of a chained command is inspected (`cd x && gh pr merge --admin`).
-    // Track a chained `cd X` so repo state is read from where the command runs.
-    let cwd = input.cwd;
+    // `cd` is followed ONLY as `cd <literal path> && ...` (one cd, top-level &&, no
+    // subshell/braces/pipes/||/&/backticks). Any other cd => cdBad => gh pr create is refused.
+    const cmd = toolInput.command || '';
+    const cdCount = (cmd.match(/(^|[^\w./-])cd(\s|$)/g) || []).length;
+    let cwd = input.cwd, cdBad = false;
+    if (cdCount) {
+        const m = /^\s*cd\s+([^\s;&|(){}`$'"\\<>~-][^\s;&|(){}`$'"\\<>]*)\s*&&([\s\S]*)$/.exec(cmd);
+        if (cdCount === 1 && m && cwd && !/[(){}`|]|\$\(|(^|[^&])&([^&]|$)/.test(m[2])) cwd = path.resolve(cwd, m[1]);
+        else cdBad = true;
+    }
     const segs = [];
-    for (const tokens of splitSegments(toolInput.command || '')) {
-        if (tokens[0] === 'cd') {
-            // unresolvable target (`cd`, `cd -`, `~`, `$VAR`): unknown cwd => fail closed
-            cwd = tokens[1] && cwd && !/^[-~$]/.test(tokens[1]) ? path.resolve(cwd, tokens[1]) : null;
-            continue;
-        }
+    for (const tokens of splitSegments(cmd)) {
         const seg = normalize(tokens);
-        if (seg) { seg.cwd = cwd; segs.push(seg); }
+        if (seg) { seg.cwd = cwd; seg.cdBad = cdBad; seg.cmd = cmd; segs.push(seg); }
     }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.
