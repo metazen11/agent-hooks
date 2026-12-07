@@ -78,7 +78,7 @@ After install, restart Claude Code to activate.
 ./reconcile-gate/test-reconcile-gate.sh
 ```
 
-Runs 110 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
+Runs 309 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
 
 ## Decision matrix
 
@@ -89,7 +89,7 @@ Runs 110 cases covering allow/deny paths, the per-project override, the single-t
 | `gh pr create --base=main --head=dev …` | allow |
 | `gh pr create -B main -H dev …` | allow |
 | `gh pr create --base main --head feat/x --force-anyway …` | allow (bypass) |
-| `gh pr create --base main --head feat/x …` | allow only with the single-trunk marker on verified `origin/main`; otherwise **deny** |
+| `gh pr create --base main --head feat/x …` | allow only with the single-trunk marker on verified `origin/main` of the target (`-R/--repo`, read from GitHub; else the repo of the command cwd, following a leading `cd X &&`); otherwise **deny** |
 | `gh pr merge … --admin`, `git push origin main` | **deny** (always) |
 | `gh pr create --base feat/x --head dev …` | **deny** |
 | `gh pr create --base main …` (no head) | **deny** |
@@ -97,3 +97,13 @@ Runs 110 cases covering allow/deny paths, the per-project override, the single-t
 | `gh pr list`, `gh pr view`, etc. | allow |
 | `mygh pr create …`, `echo …`, etc. | allow |
 | Anything not a `Bash` tool call | allow |
+
+### gh+pr allowlist and known limits
+
+If `gh` and `pr` both appear anywhere in the command (message text and heredoc bodies included), the command must be exactly one plain `gh [-R x] pr SUB` (optionally behind a single absolute `cd /x &&`) with no unquoted shell syntax (`; & | newline ` $ ( ) { } * ? [ ] ~`). SUB is a safe subcommand or create/new (marker-gated). Chains, wrappers, subshells, expansions, aliases to pr create/new/merge or `!` shell aliases are denied. There is no prose exemption: text that mentions gh pr goes in a file (`--body-file`, `-F`). `--force-anyway` is honoured only as an argument of a plain create and never skips the `--admin` deny.
+
+Known limits (not gated; GitHub branch protection plus the `agent-gate` required check is the real boundary):
+- `gh api repos/o/r/pulls` (PR creation through the API).
+- Indirect execution via a written script: `echo 'gh pr create ...' > x.sh; bash x.sh`, `bash < x.sh`, `source x.sh`. A hook cannot see the script body at run time (see the follow-up issue).
+
+Any crash (including at module load) prints the deny JSON and exits 2: Claude Code treats exit 1 as non-blocking, so an uncaught exception would otherwise fail open.

@@ -32,7 +32,7 @@ deny $'cat <<\x27END DOC\x27\nprose\nEND DOC\ngit push origin main'
 # command is the first and only command on its line, the text before `<<` is
 # plain, the delimiter is a plain quoted word and only redirections follow it.
 # A body that used to be dropped but fails any of this is shown instead.
-gated=$'The same `gh pr create` was refused once.\ngit push origin main'
+gated=$'The same `git commit` was refused once.\ngit push origin main'
 doc=$'<<\x27EOF\x27\ngit push origin main\nEOF'
 # AC4: plain first-on-line quoted heredocs stay data, whatever the body mentions.
 for line in "cat > a.md <<'EOF'" "cat <<'EOF' > a.md" "tee a.md <<'EOF'" "cat > \$S/a.md <<'EOF'" \
@@ -93,7 +93,7 @@ done
 # command may run. Prose there is still fine.
 deny $'eval "$(cat <<\x27EOF\x27\ngit push origin main\nEOF\n)"'
 deny $'bash -c "$(cat <<\x27EOF\x27\ngit push origin main\nEOF\n)"'
-allow $'git commit -m "$(cat <<\x27EOF\x27\nfix: thing\n\nThe same `gh pr create` was refused once.\nEOF\n)"'
+allow $'git commit -m "$(cat <<\x27EOF\x27\nfix: thing\n\nThe same `git commit` was refused once.\nEOF\n)"'
 # ... or the heredoc sits inside a compound command whose output is piped, ...
 deny $'if true; then\ncat <<\x27EOF\x27\ngit push origin main\nEOF\nfi | bash'
 deny $'while true; do\ncat <<\x27EOF\x27\ngit push origin main\nEOF\nbreak; done | bash'
