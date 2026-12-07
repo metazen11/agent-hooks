@@ -24,7 +24,7 @@ FAIL=0
 # GH_FAKE_REPO overrides the answer (default o/r).
 STUB="$(mktemp -d)"
 # `gh api repos/O/R/contents/...` => file $GH_API_DIR/O__R (the remote marker), else exit 1.
-printf '#!/bin/sh\n[ "$GH_FAKE" = fail ] && exit 1\nif [ "$1" = api ]; then for a; do p=$a; done; p=${p#repos/}; f="$GH_API_DIR/$(echo "${p%%/contents*}" | tr / _)"; [ -f "$f" ] && cat "$f" || exit 1; exit 0; fi\necho "${GH_FAKE_REPO:-o/r}"\n' > "$STUB/gh"
+printf '#!/bin/sh\n[ "$GH_FAKE" = fail ] && exit 1\nif [ "$1" = alias ]; then echo "$GH_FAKE_ALIASES"; exit 0; fi\nif [ "$1" = api ]; then for a; do p=$a; done; p=${p#repos/}; f="$GH_API_DIR/$(echo "${p%%/contents*}" | tr / _)"; [ -f "$f" ] && cat "$f" || exit 1; exit 0; fi\necho "${GH_FAKE_REPO:-o/r}"\n' > "$STUB/gh"
 chmod +x "$STUB/gh"
 export PATH="$STUB:$PATH"
 ORIGURL="https://github.com/o/r.git"
@@ -41,6 +41,7 @@ link_origin() {
 decision() {
     local tool_name="$1" cmd="$2"
     local payload
+    cmd="${cmd//\\/\\\\}"
     # Escape double quotes for JSON embedding.
     cmd="${cmd//\"/\\\"}"
     cmd="${cmd//$'\n'/\\n}"
@@ -180,11 +181,43 @@ HOOK_CWD="$OFFGIT" assert_decision "-R with .. segment: refused"                
 HOOK_CWD="$OFFGIT" assert_decision "-R with . segment: refused"                 "deny" "Bash" "gh pr create -R ./repo $FEATR"
 
 echo
+echo "─── issue #64 review 2: directory-change builtins and wrappers ─"
+HOOK_CWD="$MK" assert_decision "pushd <unmarked> && gh pr create: refused"   "deny" "Bash" "pushd $UM && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "popd && gh pr create: refused"               "deny" "Bash" "popd && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "chdir-style: refused"                        "deny" "Bash" "chdir $UM && gh pr create $FEATR"
+HOOK_CWD="$UM" assert_decision "relative cd: refused"                        "deny" "Bash" "cd ../$(basename "$MK") && gh pr create $FEATR"
+for W in "command gh pr create" "env FOO=1 gh pr create" "env -C $UM gh pr create" "sudo gh pr create" "\\gh pr create" "/usr/bin/gh pr create" "bash -c 'gh pr create"; do
+  CMD="$W $FEATR"; [ "${W#bash}" != "$W" ] && CMD="$CMD'"
+  HOOK_CWD="$MK" assert_decision "wrapper [$W]: refused" "deny" "Bash" "$CMD"
+done
+HOOK_CWD="$MK" assert_decision "plain gh pr create still allowed (marked cwd)" "allow" "Bash" "gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "wrapper + --force-anyway: allowed (explicit bypass)" "allow" "Bash" "env X=1 gh pr create $FEATR --force-anyway"
+export GH_FAKE_ALIASES=$'ship:\tpr create\nco:\tpr checkout'
+HOOK_CWD="$MK" assert_decision "gh alias expanding to pr create: refused"    "deny"  "Bash" "gh ship $FEATR"
+HOOK_CWD="$MK" assert_decision "unrelated gh alias: allowed"                 "allow" "Bash" "gh co 5"
+HOOK_CWD="$MK" assert_decision "gh api not alias-checked: allowed"           "allow" "Bash" "gh api user"
+GH_FAKE=fail HOOK_CWD="$MK" assert_decision "alias list errors: ignored, allowed" "allow" "Bash" "gh co 5"
+unset GH_FAKE_ALIASES
+
+echo
+echo "─── issue #64 review 3: quoted dir-change words and env tricks ─"
+HOOK_CWD="$MK" assert_decision "'cd' quoted: refused"                         "deny" "Bash" "'cd' $UM && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "c\\d backslash: refused"                      "deny" "Bash" "c\\d $UM && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "builtin cd: refused (word count differs)"     "deny" "Bash" "builtin cd $UM && gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "G\\H_REPO=x gh pr create: refused"            "deny" "Bash" "G\\H_REPO=unmarked/repo gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "declare GH_REPO: refused"                     "deny" "Bash" "declare -x GH_REPO=unmarked/repo; gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "source env file: refused"                     "deny" "Bash" "source ./env.sh; gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision ". env file: refused"                          "deny" "Bash" ". ./env.sh; gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "set -a: refused"                              "deny" "Bash" "set -a; gh pr create $FEATR"
+HOOK_CWD="$MK" assert_decision "GIT_DIR=<unmarked>: refused"                  "deny" "Bash" "GIT_DIR=$UM/.git gh pr create $FEATR"
+HOOK_CWD="$OFFGIT" assert_decision "GH_CONFIG_DIR=...: refused"               "deny" "Bash" "GH_CONFIG_DIR=/x gh pr create -R marked/repo $FEATR"
+
+echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"
 # Absence of dev/develop must NEVER imply single-trunk (offline, shallow clone,
 # forged refs all look like "no dev"). Only the committed marker opts in.
 ST="$(mktemp -d)"; STO="$(mktemp -d)"; SH="$(mktemp -d)"
-trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB" "$GHAPI" "$OFFGIT" "$MK" "$MKO" "$UM" "$UMO"' EXIT
+trap 'rm -rf "$PROJ" "$NOGIT" "$ORIGIN" "$ST" "$STO" "$SH" "$STUB" "$GHAPI" "$OFFGIT" "$MK" "$MKO" "$UM" "$UMO" "$SLOWG"' EXIT
 git init -q --bare -b main "$STO"
 S="git -C $ST -c user.email=t@t -c user.name=t"
 $S init -q -b main && link_origin "$ST" "$STO" && echo x > "$ST/f" && $S add f && $S commit -qm init && $S push -q origin main && $S fetch -q origin
@@ -302,7 +335,7 @@ HOOK_CWD="$NOGIT" assert_decision "cd x && gh pr create feat→main: DENIED" "de
 HOOK_CWD="$NOGIT" assert_decision "VAR=1 gh pr create feat→main: DENIED"   "deny" "Bash" "VAR=1 gh pr create --base main --head feat/x"
 HOOK_CWD="$NOGIT" assert_decision "gh -R o/r pr create feat→main: DENIED"  "deny" "Bash" "gh -R o/r pr create --base main --head feat/x"
 HOOK_CWD="$NOGIT" assert_decision "echo; gh pr create feat→main: DENIED"   "deny" "Bash" "echo hi; gh pr create --base main --head feat/x"
-HOOK_CWD="$NOGIT" assert_decision "dev→main chained: allowed"              "allow" "Bash" "cd x && gh pr create --base main --head dev"
+HOOK_CWD="$NOGIT" assert_decision "dev→main chained: allowed"              "allow" "Bash" "cd $NOGIT && gh pr create --base main --head dev"
 
 echo
 echo "─── round 2: pushes to main without a refspec ─"
@@ -322,6 +355,10 @@ $B checkout -q -b feat/y
 assert_decision "on feature, no upstream: bare push fails closed" "deny" "Bash" "git push"
 assert_decision "on feature: git push -u origin HEAD"  "allow" "Bash" "git push -u origin HEAD"
 assert_decision "on feature: git push origin"          "allow" "Bash" "git push origin"
+# deadline exhausted while resolving the push target must DENY, never allow (slow git stub)
+SLOWG="$(mktemp -d)"; REALGIT="$(command -v git)"
+printf '#!/bin/sh\nsleep 0.25\nexec %s "$@"\n' "$REALGIT" > "$SLOWG/git"; chmod +x "$SLOWG/git"
+PATH="$SLOWG:$PATH" RECONCILE_GATE_DEADLINE_MS=400 assert_decision "push: deadline exhausted mid-check: DENIED" "deny" "Bash" "git push origin"
 $B push -q origin feat/y && $B branch -q --set-upstream-to=origin/feat/y
 assert_decision "on feature w/ upstream: bare push allowed" "allow" "Bash" "git push"
 $B branch -q --set-upstream-to=origin/main

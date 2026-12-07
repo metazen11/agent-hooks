@@ -408,10 +408,11 @@ function parseArgs(tokens) {
 // The host kills this hook at 5s; keep total git work well under that.
 // One total budget for the whole hook: the host kills it at 5s, and every
 // segment may shell out. Exhausted => child calls throw => unverifiable => deny.
-const DEADLINE = Date.now() + 4000;
-const left = (ms) => { const r = Math.min(ms, DEADLINE - Date.now()); if (r <= 0) throw new Error('reconcile-gate deadline'); return r; };
+const DEADLINE = Date.now() + Math.min(4000, Number(process.env.RECONCILE_GATE_DEADLINE_MS) || 4000);
+const left = (ms) => { const r = Math.min(ms, DEADLINE - Date.now()); if (r <= 0) throw Object.assign(new Error('reconcile-gate deadline'), { deadline: true }); return r; };
 // gh must talk to github.com and to the -R target only, never an env-chosen host/repo.
-const GH_ENV = () => { const e = { ...process.env, GH_HOST: 'github.com' }; delete e.GH_REPO; return e; };
+const CLEAN_ENV = () => { const e = { ...process.env }; for (const k of ['GH_REPO', 'GH_CONFIG_DIR', 'GIT_DIR', 'GIT_WORK_TREE']) delete e[k]; return e; };
+const GH_ENV = () => ({ ...CLEAN_ENV(), GH_HOST: 'github.com' });
 const GIT_TIMEOUT_MS = 500;
 const LS_REMOTE_TIMEOUT_MS = 1200;
 
@@ -419,7 +420,7 @@ function git(cwd, ...args) {
     const last = args[args.length - 1];
     const timeout = typeof last === 'number' ? args.pop() : GIT_TIMEOUT_MS;
     return execFileSync('git', ['-C', cwd, ...args], {
-        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: left(timeout),
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: left(timeout), env: CLEAN_ENV(),
     });
 }
 
@@ -570,7 +571,10 @@ function pushDenyReason(rest, cwd) {
         // resolved main/master target denies.
         let up = null;
         try { up = git(cwd, 'rev-parse', '--abbrev-ref', '@{push}').trim(); }
-        catch (e) { if (!remote) return 'cannot resolve the push target of a bare git push, failing closed.' + fix; }
+        catch (e) {
+            if (e.deadline || e.code === 'ETIMEDOUT') return 'time budget exhausted resolving the push target, failing closed.' + fix;
+            if (!remote) return 'cannot resolve the push target of a bare git push, failing closed.' + fix;
+        }
         if (up && PROD_TRUNKS.has(up.slice(up.indexOf('/') + 1))) return `the push target is ${up}; never allowed.` + fix;
     }
     return null;
@@ -580,7 +584,7 @@ const MERGE_ADMIN = 'reconcile-gate: gh pr merge --admin overrides branch protec
     'Merge only after required checks and reviews pass, without --admin.';
 
 // Gate a `gh pr create` segment. Returns a deny reason or null.
-const GH_TARGET_ENV = /\bGH_(REPO|HOST|ENTERPRISE_TOKEN)\b/;
+const GH_TARGET_ENV = /GH_(REPO|HOST|ENTERPRISE_TOKEN|CONFIG_DIR)|GIT_(DIR|WORK_TREE)/;
 
 function prCreateDenyReason(args, seg, cwd) {
     const { base, head, bypass, repo, repos } = parseArgs(args);
@@ -592,8 +596,9 @@ function prCreateDenyReason(args, seg, cwd) {
     if (new Set(allRepos).size > 1) return 'reconcile-gate: gh pr create names more than one -R/--repo target; give exactly one.';
     if (seg.cdBad) return 'reconcile-gate: cannot verify where this gh pr create runs: use exactly `cd <literal path> && gh pr create ...` ' +
         '(no subshell, braces, pipes, `||`, `&`, or a second cd), or pass -R owner/repo without cd.';
-    if (GH_TARGET_ENV.test(seg.cmd) || seg.assigns.some((a) => GH_TARGET_ENV.test(a))) {
-        return 'reconcile-gate: GH_REPO / GH_HOST / GH_ENTERPRISE_TOKEN in the command change the gh target; use -R owner/repo instead.';
+    if (seg.envBad) {
+        return 'reconcile-gate: the command sets GH_REPO/GH_HOST/GH_ENTERPRISE_TOKEN/GH_CONFIG_DIR/GIT_DIR/GIT_WORK_TREE or uses ' +
+            'export/declare/set -a/source/. , which can change the gh target; use -R owner/repo and run it directly.';
     }
     const eh = process.env.GH_HOST, er = process.env.GH_REPO;
     if ((eh && eh !== 'github.com') || (er && ownerRepo(er) !== ownerRepo(seg.repo || repo))) {
@@ -627,6 +632,25 @@ function prCreateDenyReason(args, seg, cwd) {
 
 // ── Main ─────────────────────────────────────────────────────
 
+// gh built-ins cannot be shadowed by aliases, so only other first words need `gh alias list`.
+const GH_BUILTINS = new Set(['pr', 'api', 'run', 'issue', 'repo', 'auth', 'workflow', 'release', 'search', 'status', 'gist', 'alias',
+    'config', 'browse', 'cache', 'codespace', 'completion', 'extension', 'gpg-key', 'label', 'org', 'project', 'ruleset',
+    'secret', 'variable', 'ssh-key', 'help', 'version', 'attestation', 'agent-task', 'copilot', 'preview']);
+// Name of a configured gh alias that expands to `pr create` and is run by a segment, or null.
+// Errors (incl. deadline) are ignored: they must not block every gh call.
+function aliasToPrCreate(segs) {
+    const words = segs.filter((g) => g.prog === 'gh' && g.args[0] && !g.args[0].startsWith('-') && !GH_BUILTINS.has(g.args[0]));
+    if (!words.length) return null;
+    let out;
+    try {
+        out = execFileSync('gh', ['alias', 'list'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: left(GH_TIMEOUT_MS), env: GH_ENV() });
+    } catch (e) { return null; }
+    const bad = new Set(out.split('\n').map((l) => /^([^:\s]+):\s*(.*)$/.exec(l)).filter((m) => m && /\bpr\s+create\b/.test(m[2])).map((m) => m[1]));
+    const hit = words.find((g) => bad.has(g.args[0]));
+    return hit ? hit.args[0] : null;
+}
+
 function main() {
     const input = readHookInput();
     const toolInput = input.tool_input || {};
@@ -636,17 +660,38 @@ function main() {
     // `cd` is followed ONLY as `cd <literal path> && ...` (one cd, top-level &&, no
     // subshell/braces/pipes/||/&/backticks). Any other cd => cdBad => gh pr create is refused.
     const cmd = toolInput.command || '';
-    const cdCount = (cmd.match(/(^|[^\w./-])cd(\s|$)/g) || []).length;
+    const segTokens = splitSegments(cmd);
+    const plain = (t) => t.replace(/\\/g, '');
+    // Count directory changes from raw text AND quote-stripped tokens; any disagreement
+    // (`'cd'`, `c\d`) or anything but ONE absolute `cd <path> && ...` => cdBad.
+    const rawDirs = (cmd.match(/(^|[^\w./-])(cd|pushd|popd|chdir)(\s|$)/g) || []).length;
+    const tokDirs = segTokens.reduce((n, tk) => n + tk.filter((t) => /^(cd|pushd|popd|chdir)$/.test(plain(t))).length, 0);
     let cwd = input.cwd, cdBad = false;
-    if (cdCount) {
-        const m = /^\s*cd\s+([^\s;&|(){}`$'"\\<>~-][^\s;&|(){}`$'"\\<>]*)\s*&&([\s\S]*)$/.exec(cmd);
-        if (cdCount === 1 && m && cwd && !/[(){}`|]|\$\(|(^|[^&])&([^&]|$)/.test(m[2])) cwd = path.resolve(cwd, m[1]);
+    if (rawDirs || tokDirs) {
+        const m = /^\s*cd\s+(\/[^\s;&|(){}`$'"\\<>]*)\s*&&([\s\S]*)$/.exec(cmd);
+        if (rawDirs === 1 && tokDirs === 1 && m && cwd && !/[(){}`|]|\$\(|(^|[^&])&([^&]|$)/.test(m[2])) cwd = path.resolve(cwd, m[1]);
         else cdBad = true;
     }
+    // Env/target tricks in ANY token after quote removal, or env-persisting builtins.
+    const envBad = GH_TARGET_ENV.test(cmd) || segTokens.some((tk) => tk.some((t) => GH_TARGET_ENV.test(plain(t)))
+        || ['export', 'declare', 'typeset', 'source', '.'].includes(plain(tk[0]))
+        || (plain(tk[0]) === 'set' && tk.some((t) => /^-\w*a/.test(t))));
     const segs = [];
-    for (const tokens of splitSegments(cmd)) {
+    for (const tokens of segTokens) {
         const seg = normalize(tokens);
-        if (seg) { seg.cwd = cwd; seg.cdBad = cdBad; seg.cmd = cmd; segs.push(seg); }
+        if (seg) { seg.cwd = cwd; seg.cdBad = cdBad; seg.envBad = envBad; seg.cmd = cmd; segs.push(seg); }
+    }
+    const isPrCreate = (g) => g.prog === 'gh' && g.args[0] === 'pr' && g.args[1] === 'create';
+    // Wrappers/aliases are not parsed: every `pr create` in the text must be a plain gated `gh pr create`.
+    if (!cmd.includes(BYPASS_FLAG)) {
+        const text = stripNonExecutableHereDocs(cmd, false);
+        // only when a gh-ish word is present (`mygh pr create` is not gh, same as before)
+        const mentions = /\bgh\b/.test(text) ? (text.match(/\bpr\s+create\b/g) || []).length : 0;
+        if (mentions > segs.filter(isPrCreate).length) {
+            return deny('reconcile-gate: run gh pr create directly (no wrapper/alias: command, env, sudo, bash -c, \\gh, a path to gh), so the gate can see it.');
+        }
+        const alias = aliasToPrCreate(segs);
+        if (alias) return deny(`reconcile-gate: gh alias '${alias}' expands to pr create; run gh pr create directly so the gate can see it.`);
     }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.
@@ -657,16 +702,19 @@ function main() {
             return deny(MERGE_ADMIN);
         }
         if (seg.prog === 'git' && a0 === 'push') {
-            const why = pushDenyReason(seg.args.slice(1), seg.dir || input.cwd);
+            let why;
+            try { why = pushDenyReason(seg.args.slice(1), seg.dir || input.cwd); }
+            catch (e) { why = `internal error (${e.message}), failing closed.`; }
             if (why) return deny(`reconcile-gate: ${why}`);
         }
     }
     for (const seg of segs) {
-        if (seg.prog === 'gh' && seg.args[0] === 'pr' && seg.args[1] === 'create') {
+        if (isPrCreate(seg)) {
             const why = prCreateDenyReason(seg.args.slice(2), seg, seg.dir || seg.cwd);
             if (why) return deny(why);
         }
     }
+    if (segs.length && Date.now() > DEADLINE) return deny('reconcile-gate: hook time budget exhausted before every check finished (fail closed).');
     return allow();
 }
 
