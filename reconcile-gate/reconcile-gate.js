@@ -683,6 +683,25 @@ function prAllowlistDenial(cmd) {
     const body = cd ? cd[2] : cmd;
     const segs = splitSegments(body).map((tk) => tk.map((t) => t.replace(/\\/g, '')));
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
+    // A line continuation (backslash-newline) can assemble `gh`/`pr` only in the shell: refuse when it
+    // is in a command that mentions gh once the continuations are joined.
+    if (/\\\n/.test(cmd) && /(^|[^\w.-])(\S*\/)?gh(?![\w.-])/.test(cmd.replace(/\\\n/g, ''))) {
+        return DIRECT("line continuations aren't allowed; put the command on one line");
+    }
+    for (const w of segs) {
+        // a glob in command position that would match `gh` (`g*`, `?h`, `[g]h`)
+        const base = (w[0] || '').split('/').pop();
+        if (/[*?[\]]/.test(base)) {
+            const re = new RegExp('^' + base.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+            if (re.test('gh')) return DIRECT('a glob in command position could expand to gh');
+        }
+        // the gh subcommand must be a literal word (denies `p?`, `[p]r`, `p*`, `$X`), whatever else is in the command
+        if (isGh(w[0] || '')) {
+            const n = normalize(w);
+            const sub = n && n.args.find((t) => !t.startsWith('-'));
+            if (sub !== undefined && !/^[a-z][a-z-]*$/.test(sub)) return DIRECT('the gh subcommand must be a literal word');
+        }
+    }
     const rawWords = cmd.replace(/[\\'"]/g, '').split(/[\s=!;&|()`{}<>$,:/]+/);
     let involved = rawWords.includes('gh') && rawWords.includes('pr');
     const words = [];

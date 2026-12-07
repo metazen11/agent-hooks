@@ -291,6 +291,18 @@ allow@@gh pr  create FFF
 allow@@gh 'pr' 'create' FFF
 allow@@gh pr cr\eate FFF
 allow@@gh pr merge 1 --squash
+deny@@gh p\\nr create FFF
+deny@@gh pr \\ncreate FFF
+deny@@g\\nh pr create FFF
+deny@@gh p? create FFF
+deny@@gh [p]r create FFF
+deny@@gh p* create FFF
+deny@@g* pr create FFF
+deny@@gh pr\\n create FFF
+deny@@gh \\npr create FFF
+deny@@gh $X create FFF
+deny@@gh -t pr create FFF
+allow@@gh issue list
 deny@@echo x | xargs -t gh pr create FFF
 deny@@sudo -n gh pr create FFF
 deny@@sudo -b gh pr create FFF
