@@ -61,6 +61,18 @@
  * X); push checks still use the hook's cwd (or an absolute `-C`).
  */
 
+// Claude Code treats a hook exit code of 1 (an uncaught crash) as NON-blocking, i.e. fail OPEN.
+// Any crash, even at module load, must print the deny JSON and exit 2.
+function failClosed(e) {
+    try {
+        console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+            permissionDecisionReason: `reconcile-gate internal error, failing closed: ${e && e.message}` } }));
+    } finally { process.exit(2); }
+}
+process.on('uncaughtException', failClosed);
+process.on('unhandledRejection', failClosed);
+if (process.env.RECONCILE_GATE_TEST_THROW === 'load') throw new Error('forced load exception');
+
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -675,6 +687,55 @@ function hasUnquotedShellSyntax(text) {
     return false;
 }
 
+// Quote-aware words: [{ t: text after quote/backslash removal and continuation joining, glob, dollar, cont }]
+// per segment (split on unquoted ; & | ( ) newline). No regex is built from the input.
+function scanWords(text) {
+    const segs = [];
+    let words = [], cur = '', glob = false, dollar = false, cont = false, has = false, q = null;
+    const endW = () => { if (has) words.push({ t: cur, glob, dollar, cont }); cur = ''; glob = dollar = cont = has = false; };
+    const endS = () => { endW(); if (words.length) segs.push(words); words = []; };
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (q === "'") { if (c === "'") q = null; else cur += c; continue; }
+        if (c === '\\') {
+            if (text[i + 1] === '\n') { cont = true; has = true; i++; continue; }
+            cur += text[i + 1] === undefined ? '' : text[++i]; has = true; continue;
+        }
+        if (q === '"') { if (c === '"') q = null; else { if (c === '$' || c === '`') dollar = true; cur += c; } continue; }
+        if (c === "'" || c === '"') { q = c; has = true; continue; }
+        if (';&|()\n'.includes(c)) { endS(); continue; }
+        if (/\s/.test(c)) { endW(); continue; }
+        if ('*?[]'.includes(c)) glob = true;
+        if (c === '$' || c === '`') dollar = true;
+        cur += c; has = true;
+    }
+    endS();
+    return segs;
+}
+
+// Deny reason for unquoted globs / expansions that can assemble `gh` or `pr` only inside the shell.
+// Quoted-delimiter heredoc bodies (inert data, unless fed to a shell) are skipped so prose `?` is fine.
+function globDenial(cmd) {
+    const lines = [];
+    let end = null, shellFed = false;
+    for (const line of cmd.split('\n')) {
+        if (end !== null) { if (line.trim() === end) { end = null; lines.push(line); } else if (shellFed) lines.push(line); continue; }
+        lines.push(line);
+        const m = /<<-?[ \t]*(['"])(\w+)\1/.exec(line);
+        if (m) { end = m[2]; shellFed = /\b((ba|z|da|k)?sh|eval|source|xargs)\b/.test(line.slice(0, m.index)); }
+    }
+    const isGh = (t) => /^(\S*\/)?gh$/.test(t);
+    for (const words of scanWords(lines.join('\n'))) {
+        const ci = words.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w.t));
+        const cw = ci >= 0 ? words[ci] : null;
+        if (cw && (cw.glob || cw.dollar || cw.cont)) return 'the command word has an unquoted glob, expansion or line continuation';
+        const gi = words.findIndex((w) => isGh(w.t));
+        if (gi >= 0 && words.slice(gi + 1).some((w) => w.glob)) return 'an unquoted glob after gh could expand to a subcommand';
+        if (words.some((w) => w.glob) && words.some((w) => ['pr', 'create', 'new', 'merge'].includes(w.t))) return 'an unquoted glob next to pr/create could assemble gh pr';
+    }
+    return null;
+}
+
 // ONE rule: if `gh` and `pr` both appear ANYWHERE in the raw command (heredoc bodies and message text
 // included), it must be exactly one plain simple command `gh [-R x] pr <safe-sub|create|new>`
 // (optionally behind a single absolute `cd /x &&`) with no unquoted shell syntax. Else deny.
@@ -688,20 +749,19 @@ function prAllowlistDenial(cmd) {
     if (/\\\n/.test(cmd) && /(^|[^\w.-])(\S*\/)?gh(?![\w.-])/.test(cmd.replace(/\\\n/g, ''))) {
         return DIRECT("line continuations aren't allowed; put the command on one line");
     }
+    let literalBad = false;
+    const gd = globDenial(cmd);
+    if (gd) return DIRECT(gd);
     for (const w of segs) {
-        // a glob in command position that would match `gh` (`g*`, `?h`, `[g]h`)
-        const base = (w[0] || '').split('/').pop();
-        if (/[*?[\]]/.test(base)) {
-            const re = new RegExp('^' + base.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
-            if (re.test('gh')) return DIRECT('a glob in command position could expand to gh');
-        }
-        // the gh subcommand must be a literal word (denies `p?`, `[p]r`, `p*`, `$X`), whatever else is in the command
-        if (isGh(w[0] || '')) {
-            const n = normalize(w);
-            const sub = n && n.args.find((t) => !t.startsWith('-'));
-            if (sub !== undefined && !/^[a-z][a-z-]*$/.test(sub)) return DIRECT('the gh subcommand must be a literal word');
-        }
+        // the gh subcommand must be a literal word at EVERY gh token (denies `p?`, `[p]r`, `p*`, `$X`)
+        w.forEach((t, i) => {
+            if (!isGh(t)) return;
+            const n = normalize(w.slice(i));
+            const sub = n && n.args.find((x) => !x.startsWith('-'));
+            if (sub !== undefined && !/^[a-z][a-z-]*$/.test(sub)) literalBad = true;
+        });
     }
+    if (literalBad) return DIRECT('the gh subcommand must be a literal word');
     const rawWords = cmd.replace(/[\\'"]/g, '').split(/[\s=!;&|()`{}<>$,:/]+/);
     let involved = rawWords.includes('gh') && rawWords.includes('pr');
     const words = [];
@@ -726,6 +786,7 @@ function prAllowlistDenial(cmd) {
 }
 
 function main() {
+    if (process.env.RECONCILE_GATE_TEST_THROW === 'main') throw new Error('forced test exception');
     const input = readHookInput();
     const toolInput = input.tool_input || {};
     if (input.tool_name !== 'Bash') return allow();
@@ -788,4 +849,4 @@ function main() {
     return allow();
 }
 
-main();
+try { main(); } catch (e) { failClosed(e); }

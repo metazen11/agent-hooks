@@ -78,7 +78,7 @@ After install, restart Claude Code to activate.
 ./reconcile-gate/test-reconcile-gate.sh
 ```
 
-Runs 292 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
+Runs 309 cases covering allow/deny paths, the per-project override, the single-trunk opt-in (shallow clone, ls-remote failure, forged ref, repointed origin, gh failure, stale master marker, working-tree/feature-branch-only and malformed config all deny), command prefixes/chains, and the always-deny rules. The suite stubs `gh` on PATH and gives fixture repos a GitHub-style origin URL routed by `url.<bare>.insteadOf`.
 
 ## Decision matrix
 
@@ -105,3 +105,5 @@ If `gh` and `pr` both appear anywhere in the command (message text and heredoc b
 Known limits (not gated; GitHub branch protection plus the `agent-gate` required check is the real boundary):
 - `gh api repos/o/r/pulls` (PR creation through the API).
 - Indirect execution via a written script: `echo 'gh pr create ...' > x.sh; bash x.sh`, `bash < x.sh`, `source x.sh`. A hook cannot see the script body at run time (see the follow-up issue).
+
+Any crash (including at module load) prints the deny JSON and exits 2: Claude Code treats exit 1 as non-blocking, so an uncaught exception would otherwise fail open.

@@ -303,6 +303,21 @@ deny@@gh \\npr create FFF
 deny@@gh $X create FFF
 deny@@gh -t pr create FFF
 allow@@gh issue list
+deny@@g[ pr create FFF
+deny@@g[[ pr create FFF
+deny@@/usr/bin/g[ pr create FFF
+deny@@g[h pr create FFF
+deny@@FOO=1 g? pr create FFF
+deny@@FOO=1 g* pr create FFF
+deny@@gh pr view 1; x gh p? create FFF
+deny@@$(echo g)h pr create FFF
+deny@@`echo g`h pr create FFF
+deny@@"g"\\n"h" pr create FFF
+deny@@g\\n'h' pr create FFF
+deny@@'g'\\nh pr create FFF
+deny@@env g* pr create FFF
+allow@@git commit -m "why? because [x] *"
+allow@@cat > f <<'EOF'\nWhat? yes [x] *\nEOF
 deny@@echo x | xargs -t gh pr create FFF
 deny@@sudo -n gh pr create FFF
 deny@@sudo -b gh pr create FFF
@@ -353,6 +368,11 @@ allow@@gh pr comment 1 -b "see gh pr create"
 deny@@git commit -m "$(gh pr create FFF)"
 deny@@git commit -m "see gh pr create docs"
 TABLE
+
+for MODE in main load; do
+  OUT=$(echo '{"tool_name":"Bash","cwd":"/","tool_input":{"command":"echo hi"}}' | RECONCILE_GATE_TEST_THROW=$MODE node "$HOOK") && RC=0 || RC=$?
+  if [[ $RC -eq 2 && "$OUT" == *'"permissionDecision":"deny"'* ]]; then echo "  PASS  forced $MODE exception: exit 2 + deny JSON"; PASS=$((PASS+1)); else echo "  FAIL  forced $MODE exception rc=$RC out=$OUT"; FAIL=$((FAIL+1)); fi
+done
 
 echo
 echo "─── single-trunk is POSITIVE opt-in (marker on SHA-verified origin/main) ─"
