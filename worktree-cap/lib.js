@@ -191,6 +191,16 @@ function squashLanded(wtPath, trunk, branch, head) {
  * Worktrees that are landed and recent are omitted. No trunk found =>
  * cannot prove landed => unlanded (fail closed).
  */
+/**
+ * The merge queue's own permanent checkouts are infrastructure, not work: a DETACHED worktree carrying the queue's
+ * owner marker in its git dir (merge-queue), or detached exactly at the trunk tip (queue-runner, the drainer's checkout).
+ */
+function queueOwned(p, head, trunk) {
+    const gd = tryGit(p, ['rev-parse', '--absolute-git-dir']);
+    try { if (gd && fs.lstatSync(path.join(gd, 'merge-queue-owner')).isFile()) return true; } catch { /* no marker */ }
+    return !!trunk && head === tryGit(p, ['rev-parse', `${trunk}^{commit}`]);
+}
+
 function scan(root, now = Math.floor(Date.now() / 1000)) {
     const trunk = trunkRef(root);
     const out = tryGit(root, ['worktree', 'list', '--porcelain']) || '';
@@ -204,6 +214,7 @@ function scan(root, now = Math.floor(Date.now() / 1000)) {
             result.unlanded.push({ path: p, branch, ahead: NaN, age: 0, hold: null, ready: false, staleMarker: false });
             continue;
         }
+        if (branch === '(detached)' && queueOwned(p, head, trunk)) continue;
         const num = (v) => (v !== null && /^\d+$/.test(v) ? Number(v) : NaN);
         // null git output must stay NaN: Number(null) === 0 would read as "landed".
         const ahead = trunk ? num(tryGit(p, ['rev-list', '--count', `${trunk}..HEAD`])) : NaN;

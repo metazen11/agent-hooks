@@ -214,5 +214,18 @@ git -C "$R4" cherry-pick "$(git -C "$R4/.worktrees/ch" rev-parse HEAD)" 2>/dev/n
 echo more >> "$R4/g"; git -C "$R4" commit -qam "main edits the same file after"; git -C "$R4" push -q origin main; git -C "$R4" fetch -q
 eq "$(cnt4)" "" "patch already in trunk (git cherry all '-') although main later edited it => landed"
 
+# ── queue-owned detached worktrees (merge-queue marker; queue-runner at trunk tip) do not count ──
+newrepo q1; Q1="$T/q1"; echo 9 > "$Q1/.worktree-cap"; git -C "$Q1" remote set-head origin main >/dev/null 2>&1
+unlanded "$Q1" real
+QW="$Q1/.claude/worktrees"; mkdir -p "$QW"
+git -C "$Q1" worktree add -q --detach "$QW/merge-queue" origin/main
+echo x > "$QW/merge-queue/m.txt"; git -C "$QW/merge-queue" add -A; git -C "$QW/merge-queue" commit -q -m "queue gate merge"  # ahead of trunk, like a gated M
+: > "$(git -C "$QW/merge-queue" rev-parse --absolute-git-dir)/merge-queue-owner"
+git -C "$Q1" worktree add -q --detach "$QW/queue-runner" origin/main  # detached at the trunk tip
+git -C "$Q1" worktree add -q --detach "$QW/stray" origin/main
+echo y > "$QW/stray/s.txt"; git -C "$QW/stray" add -A; git -C "$QW/stray" commit -q -m "stray detached work"  # no marker: counts
+cntq() { node "$D/cli.js" check "$Q1" --json 2>/dev/null | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(j.unlanded.map(w=>w.path.split("/").pop()).sort().join(","))'; }
+eq "$(cntq)" "real,stray" "merge-queue (marker) and queue-runner (detached at trunk tip) are not counted; real + unmarked detached are"
+
 echo "$((n-fails))/$n worktree-cap checks passed"
 exit $((fails>0))
