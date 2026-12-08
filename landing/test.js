@@ -118,9 +118,30 @@ assert.equal(git(primary, 'ls-remote', '--heads', 'origin', 'work/squashed'), ''
 assert.equal(cleanup({ pr: 1, cwd: primary }).ok, true, 'idempotent');
 assert.deepEqual(scan(primary).prunable, []);
 
+// 4b. remote-only branch: backed up (tag at merged head) before the leased delete; stale remote tip refused
+const ro = 'work/remote-only';
+git(primary, 'checkout', '-q', '-b', ro, 'origin/main'); write(primary, 'ro.txt', 'r\n'); git(primary, 'add', '.'); git(primary, 'commit', '-qm', 'ro');
+const roSha = git(primary, 'rev-parse', 'HEAD');
+git(primary, 'push', '-q', 'origin', ro); git(primary, 'checkout', '-q', 'main'); git(primary, 'branch', '-D', ro);
+pr({ headRefName: ro, headRefOid: 'b'.repeat(40) });
+r = cleanup({ pr: 2, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /origin\/work\/remote-only .* not the merged head/, 'remote tip must equal merged head');
+pr({ headRefName: ro, headRefOid: roSha });
+r = cleanup({ pr: 2, cwd: primary });
+assert.equal(r.ok, true, r.error);
+assert.equal(git(primary, 'rev-parse', `refs/tags/backup/${ro}-final`), roSha, 'remote-only head backed up before delete');
+assert.equal(git(primary, 'ls-remote', '--heads', 'origin', ro), '', 'remote-only branch deleted');
+// ls-remote failure is an error, not "branch absent"
+fs.renameSync(origin, `${origin}.down`);
+pr({ headRefName: 'work/ghost', headRefOid: roSha });
+r = cleanup({ pr: 3, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /ls-remote failed/);
+fs.renameSync(`${origin}.down`, origin);
+
 // 5. hook command parsing + scratch list
 assert.deepEqual(prFromCommand('gh pr merge 42 --squash'), { repo: undefined, pr: '42' });
-assert.deepEqual(prFromCommand('cd x && gh -R o/r pr merge --squash 7 --match-head-commit abc'), { repo: 'o/r', pr: '7' });
+assert.deepEqual(prFromCommand('gh pr merge --squash 7 --match-head-commit abc'), { repo: undefined, pr: '7' });
+for (const c of ['cd ../other && gh pr merge 42', 'gh -R o/r pr merge 42', 'gh pr merge 42 --repo o/r']) assert.equal(prFromCommand(c), null, c);
 assert.equal(prFromCommand('gh pr merge --squash'), null, 'bare merge (current branch) is not parsed');
 assert.equal(prFromCommand('gh pr view 42'), null);
 for (const c of ['echo gh pr merge 42', '# gh pr merge 42', 'cat <<EOF\ngh pr merge 42\nEOF', 'gh pr merge 42; rm -rf x', 'echo $(gh pr merge 42)']) assert.equal(prFromCommand(c), null, c);

@@ -73,7 +73,8 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   const localTip = tip(`refs/heads/${branch}`);
   if (localTip && localTip !== oid) return fail(`local ${branch} (${localTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
   const ls = run('git', ['ls-remote', '--heads', 'origin', branch], primary);
-  const remoteTip = ls.ok && ls.out ? ls.out.split(/\s+/)[0] : null;
+  if (!ls.ok) return fail(`cannot verify origin/${branch} (ls-remote failed: ${ls.err}); retry`);
+  const remoteTip = ls.out ? ls.out.split(/\s+/)[0] : null;
   if (remoteTip && remoteTip !== oid) return fail(`origin/${branch} (${remoteTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
   const wt = all.find(w => w.branch === branch);
   if (wt && fs.realpathSync(wt.path) === fs.realpathSync(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
@@ -86,10 +87,11 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   }
   const tag = `backup/${branch}-final`;
   const tagTip = () => tip(`refs/tags/${tag}^{commit}`);
-  if (localTip) {
-    if (tagTip() && tagTip() !== localTip) return fail(`${tag} already exists at a different commit; refusing (move it aside first)`);
+  if (localTip || remoteTip) {
+    if (tagTip() && tagTip() !== oid) return fail(`${tag} already exists at a different commit; refusing (move it aside first)`);
     if (!dryRun && !tagTip()) {
-      const t = run('git', ['tag', tag, localTip], primary);
+      if (!localTip && !run('git', ['fetch', '-q', 'origin', `refs/heads/${branch}`], primary).ok) return fail(`cannot fetch origin/${branch} to back it up`);
+      const t = run('git', ['tag', tag, oid], primary);
       if (!t.ok) return fail(`cannot tag ${tag}: ${t.err}`);
     }
     steps.push(`tag ${tag}`);
@@ -103,7 +105,7 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   }
   if (localTip) {
     if (!dryRun) {
-      if (tagTip() !== localTip) return fail(`backup tag ${tag} missing; branch kept`);
+      if (tagTip() !== oid) return fail(`backup tag ${tag} missing; branch kept`);
       const r = run('git', ['branch', '-D', branch], primary);
       if (!r.ok) return fail(`branch delete failed: ${r.err}`);
     }
@@ -111,7 +113,9 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   }
   if (remoteTip) {
     if (!dryRun) {
-      const r = run('git', ['push', 'origin', '--delete', branch], primary);
+      if (tagTip() !== oid) return fail(`backup tag ${tag} missing; remote branch kept`);
+      // lease on the verified tip: a concurrent push makes this fail instead of losing the newer commit
+      const r = run('git', ['push', `--force-with-lease=refs/heads/${branch}:${remoteTip}`, 'origin', '--delete', branch], primary);
       if (!r.ok) return fail(`remote delete failed: ${r.err}`);
     }
     steps.push(`delete remote branch origin/${branch}`);
@@ -121,10 +125,11 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
 
 /** PR argument of a `gh pr merge` command, or null (a bare merge targets the current branch: not parsed, no cleanup). */
 function prFromCommand(cmd) {
-  // Structural: a single-line command that IS the merge (optionally after `cd <dir> &&`); echo/comment/heredoc text never matches.
-  if (typeof cmd !== 'string' || /[\n#`$]/.test(cmd)) return null;
-  const m = /^\s*(?:cd\s+\S+\s*&&\s*)?gh\s+(?:-R\s+(\S+)\s+)?pr\s+merge\s+(?:[^;&|]*?\s)?(\d+|https?:\/\/\S+)(?:\s[^;&|]*)?$/.exec(cmd);
-  return m ? { repo: m[1], pr: m[2] } : null;
+  // Structural: a single-line command that IS the merge, run in the hook's own cwd. A `cd`, -R/--repo or any chaining would
+  // change which repo the PR number means, so those are not parsed (no cleanup; the CLI is the explicit path).
+  if (typeof cmd !== 'string' || /[\n#`$;&|<>]|\s(-R|--repo)\b/.test(cmd)) return null;
+  const m = /^\s*gh\s+pr\s+merge\s+(?:\S+\s+)*?(\d+|https?:\/\/\S+)(?:\s.*)?$/.exec(cmd);
+  return m ? { repo: undefined, pr: m[1] } : null;
 }
 
 function hookMain() {
