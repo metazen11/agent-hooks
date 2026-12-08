@@ -127,6 +127,19 @@ hook "$d" --session-end
 check "published history not rewritten" test "$h" == "$(head_sha "$d")"
 rm -rf "$d"
 
+echo "Case 8: tool scratch (.playwright-mcp/, .git-scratch-*, .remember/, .claude/) is never committed"
+d="$(setup)"
+mkdir -p "$d/w/.playwright-mcp" "$d/w/.remember" "$d/w/.claude/worktrees"
+echo s >"$d/w/.playwright-mcp/shot.png"; echo s >"$d/w/.git-scratch-abc"
+echo s >"$d/w/.remember/m.md"; echo s >"$d/w/.claude/x.json"
+echo dirty >"$d/w/file.txt"
+hook "$d" --session-end
+check "real change committed" test "$(git -C "$d/w" show HEAD:file.txt)" == dirty
+check "scratch not in commit" \
+    test -z "$(git -C "$d/w" ls-tree -r --name-only HEAD | grep -E '^(\.playwright-mcp/|\.git-scratch-|\.remember/|\.claude/)' || true)"
+check "scratch left untouched on disk" test -f "$d/w/.playwright-mcp/shot.png"
+rm -rf "$d"
+
 echo
 echo "Result: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

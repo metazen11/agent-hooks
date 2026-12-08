@@ -432,6 +432,30 @@ try {
   realGit(['fetch', 'origin'], qprimary);
   assert.equal(worktreeAdmission(qcommon), null, 'a commit whose patch already landed on trunk (git cherry all "-") is landed');
 
+  // Content-landed signal (shared lib/squash-landed.js): branch work that reached trunk as DIFFERENT commits
+  // (neither cherry nor whole-diff patch-id matches) is landed iff every changed file is identical in trunk.
+  const gitT = (args, cwd) => realGit(['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], cwd);
+  const bDir = path.join(wtDir, 'b');
+  fs.writeFileSync(path.join(bDir, 'f1.txt'), 'one\n');
+  fs.writeFileSync(path.join(bDir, 'f2.txt'), 'two\n');
+  realGit(['add', '.'], bDir);
+  gitT(['commit', '-m', 'b: both files in one commit'], bDir);
+  assert.match(worktreeAdmission(qcommon) || '', /not verified/, 'fixture: unlanded branch b blocks');
+  for (const f of ['f1.txt', 'f2.txt']) {
+    fs.writeFileSync(path.join(qprimary, f), f === 'f1.txt' ? 'one\n' : 'two\n');
+    realGit(['add', f], qprimary);
+    gitT(['commit', '-m', `trunk: ${f} separately`], qprimary);
+  }
+  realGit(['push', 'origin', 'main'], qprimary);
+  realGit(['fetch', 'origin'], qprimary);
+  assert.equal(worktreeAdmission(qcommon), null, 'branch whose changed files are all identical in trunk counts as landed (squash/split merge)');
+  fs.writeFileSync(path.join(qprimary, 'f2.txt'), 'two edited later\n');
+  gitT(['commit', '-am', 'trunk edits f2 again'], qprimary);
+  realGit(['push', 'origin', 'main'], qprimary);
+  realGit(['fetch', 'origin'], qprimary);
+  assert.match(worktreeAdmission(qcommon) || '', /not verified/, 'a changed file that differs in trunk keeps the branch unlanded (fail closed)');
+  dropWt('b');
+
   assert.equal(denial(preflight('no-owner-session')), true, 'private worktree request without owner-intent token is denied');
 
   const agentSession = 'agent-isolation-session';

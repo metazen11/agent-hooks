@@ -78,7 +78,10 @@ const CONFIG = {
 // Track checkpoints to avoid excessive commits
 // Agent runtime state, never checkpointed (agent-memory #197). Top-anchored
 // so it works from any subdirectory; used by hasChanges() and snapshot().
-const RUNTIME_PATHSPEC = [':/', ':(top,exclude).agent-memory-codex', ':(top,exclude).anvil'];
+// Agent runtime state + tool scratch (.playwright-mcp screenshots/logs were once committed by the session-end
+// commit). ONE list in lib/tool-scratch.js, shared with landing/post-merge-cleanup.
+const { TOOL_SCRATCH } = require('../lib/tool-scratch.js');
+const RUNTIME_PATHSPEC = [':/', ...TOOL_SCRATCH.map(p => `:(top,exclude,glob)${p}`)];
 
 const CHECKPOINT_COOLDOWN_MS = 30000; // 30 seconds between checkpoints
 let lastCheckpointTime = 0;

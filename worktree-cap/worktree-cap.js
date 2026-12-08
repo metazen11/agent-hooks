@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { contentLanded } = require('../lib/squash-landed.js');
 
 const CAP = 5;
 const TOKEN_TTL_MS = 2 * 60 * 1000;
@@ -154,7 +155,9 @@ function landedOnIntegration(pathname, target, aheadCount) {
   const trunkPatches = runGitRaw(['-C', pathname, 'log', '--first-parent', '--no-ext-diff', '--binary', '-p', '--pretty=format:commit %H', `${base}..${target}`], pathname);
   if (trunkPatches === null) return null;
   const trunkIds = patchIds(trunkPatches, pathname);
-  return trunkIds ? trunkIds.includes(branchIds[0]) : null;
+  if (trunkIds && trunkIds.includes(branchIds[0])) return true;
+  // Squash/rebase merges that patch-id cannot match: landed when every file the branch changed is identical in trunk.
+  return contentLanded(pathname, target);
 }
 
 function landingGuidance(target) {

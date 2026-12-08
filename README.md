@@ -83,6 +83,16 @@ regardless of local setup.
 
 Full contract, including the emergency override: [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### After the squash merge: clean up
+
+Landing is not finished until the branch and worktree are gone. After the squash merge of a PR, from the **primary** checkout:
+
+```bash
+node ~/_CODING/hooks/landing/post-merge-cleanup.js <pr-number|url> [--repo owner/name] [--dry-run]
+```
+
+It verifies the PR is `MERGED`, tags `backup/<branch>-final` at the branch head, removes the worktree (refuses and prints the files if it holds uncommitted/untracked work that is not tool scratch), deletes the local branch (only after the tag exists) and the remote branch if still present. `node landing/install.js` also wires it as a PostToolUse hook on a PR merge command (it skips with a hint when run from inside the worktree) and installs `landing-report.js`, a SessionStart report of `unlanded +N commits` / `prunable` worktrees. Both the report and the `worktree-cap` guard use `lib/squash-landed.js`: a branch whose changed files are all identical in trunk counts as landed, so squash-merged branches stop looking unlanded. Tool scratch (`.playwright-mcp/`, `.git-scratch-*`, `.remember/`, `.claude/`, runtime dirs; one list in `lib/tool-scratch.js`) is never auto-committed by git-session.
+
 ## Available Hooks
 
 ### pre-commit
@@ -408,3 +418,22 @@ Fixes the claude-mem plugin's PostToolUse hook that causes multi-second hangs af
 ```
 
 Re-run after claude-mem plugin updates. See [`MEMORY.md`](MEMORY.md) for full background.
+
+### `bin/asana` — shared Asana REST CLI
+
+Stdlib-only Python 3, one file. Reads the Asana PAT from the macOS login Keychain
+(service `asana-pat`, override with `ASANA_KEYCHAIN_SERVICE`); falls back to `$ASANA_PAT`
+(CI/Linux). The token is never printed or placed in argv.
+
+Install (once per machine):
+
+```
+ln -sf ~/_CODING/hooks/bin/asana ~/.local/bin/asana   # any dir on PATH
+security add-generic-password -U -a "$USER" -s asana-pat -w   # prompts for the PAT
+```
+
+Rotation = update that one Keychain item (re-run the `add-generic-password -U` line); no repo or `.env` changes.
+
+Usage: `asana me | get <gid> | comment <gid> (<text>|-|--file F) | create --project <gid> --name <n> [--notes-file F] [--assignee me] | search --workspace <gid> --text <q> | complete <gid>`.
+Comments are plain `text` (never `html_text`). Non-2xx prints the Asana error to stderr and exits 1.
+Tests: `bash bin/test-asana.sh`.

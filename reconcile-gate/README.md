@@ -107,3 +107,7 @@ Known limits (not gated; GitHub branch protection plus the `agent-gate` required
 - Indirect execution via a written script: `echo 'gh pr create ...' > x.sh; bash x.sh`, `bash < x.sh`, `source x.sh`. A hook cannot see the script body at run time (see the follow-up issue).
 
 Any crash (including at module load) prints the deny JSON and exits 2: Claude Code treats exit 1 as non-blocking, so an uncaught exception would otherwise fail open.
+
+## After landing
+
+A merged PR still leaves its branch and worktree behind. Run `landing/post-merge-cleanup.js <pr>` (see the root README, "After the squash merge: clean up").
