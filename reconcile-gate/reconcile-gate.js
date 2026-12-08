@@ -725,7 +725,11 @@ function globDenial(cmd) {
         if (m) { end = m[2]; shellFed = /\b((ba|z|da|k)?sh|eval|source|xargs)\b/.test(line.slice(0, m.index)); }
     }
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
-    for (const words of scanWords(lines.join('\n'))) {
+    const segs = scanWords(lines.join('\n'));
+    // Only a command that could form a gh PR call needs the strict rule: after quote/backslash stripping
+    // and continuation joining it must contain a pr/create/new/merge word. Everything else is ordinary work.
+    if (!segs.some((ws) => ws.some((w) => ['pr', 'create', 'new', 'merge'].includes(w.t)))) return null;
+    for (const words of segs) {
         const ci = words.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w.t));
         const cw = ci >= 0 ? words[ci] : null;
         if (cw && (cw.glob || cw.dollar || cw.cont)) return 'the command word has an unquoted glob, expansion or line continuation';

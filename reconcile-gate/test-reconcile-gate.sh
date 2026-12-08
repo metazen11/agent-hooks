@@ -317,6 +317,9 @@ deny@@g\\n'h' pr create FFF
 deny@@'g'\\nh pr create FFF
 deny@@env g* pr create FFF
 allow@@git commit -m "why? because [x] *"
+allow@@J=/x; $J/venv/bin/python -m pytest tests
+allow@@git -c credential.helper='!gh auth git-credential' fetch origin; for b in a b; do echo $b; done
+allow@@git -c credential.helper='!gh auth git-credential' fetch origin\nfor b in a b; do $b/x; done
 allow@@cat > f <<'EOF'\nWhat? yes [x] *\nEOF
 deny@@echo x | xargs -t gh pr create FFF
 deny@@sudo -n gh pr create FFF
