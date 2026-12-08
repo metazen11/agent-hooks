@@ -725,7 +725,15 @@ function globDenial(cmd) {
         if (m) { end = m[2]; shellFed = /\b((ba|z|da|k)?sh|eval|source|xargs)\b/.test(line.slice(0, m.index)); }
     }
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
-    for (const words of scanWords(lines.join('\n'))) {
+    const segs = scanWords(lines.join('\n'));
+    // The command-word rule applies only when a command word has a DYNAMIC BASENAME (unquoted
+    // glob/$/backtick/continuation after the last '/', e.g. `$(printf g)h` splits to `$`), since only
+    // then can the shell assemble `gh`. `$J/venv/bin/python` has a literal basename: ordinary work.
+    const dynBase = (w) => (w.glob || w.dollar || w.cont) && (w.cont || /[*?[\]$`]/.test(w.t.slice(w.t.lastIndexOf('/') + 1)));
+    const cmdWord = (ws) => ws.find((w) => !/^[A-Za-z_]\w*=/.test(w.t));
+    // Any unquoted glob anywhere (`env g* pr create`) also keeps the checks below active.
+    if (!segs.some((ws) => { const c = cmdWord(ws); return (c && dynBase(c)) || ws.some((w) => w.glob); })) return null;
+    for (const words of segs) {
         const ci = words.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w.t));
         const cw = ci >= 0 ? words[ci] : null;
         if (cw && (cw.glob || cw.dollar || cw.cont)) return 'the command word has an unquoted glob, expansion or line continuation';
