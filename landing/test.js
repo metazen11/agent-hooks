@@ -175,6 +175,30 @@ fs.mkdirSync(path.join(nest, '.playwright-mcp')); write(path.join(nest, '.playwr
 r = cleanup({ pr: 4, cwd: primary });
 assert.equal(r.ok, true, r.error); assert.ok(!fs.existsSync(nest), 'scratch-only worktree removed');
 
+// 4d. nested worktree inside an IGNORED scratch dir (.playwright-mcp/inner) blocks; nothing deleted
+const nest2 = addWt('nest2');
+git(nest2, 'commit', '--allow-empty', '-qm', 'n2');
+const nest2Sha = git(nest2, 'rev-parse', 'HEAD');
+fs.mkdirSync(path.join(nest2, '.playwright-mcp'));
+write(nest2, '.gitignore', '.playwright-mcp/\n'); git(nest2, 'add', '.gitignore'); git(nest2, 'commit', '-qm', 'ignore');
+const nest2Tip = git(nest2, 'rev-parse', 'HEAD');
+git(primary, 'worktree', 'add', '-q', '-b', 'work/inner2', path.join(nest2, '.playwright-mcp', 'inner'), 'origin/main');
+pr({ headRefName: 'work/nest2', headRefOid: nest2Tip });
+r = cleanup({ pr: 5, cwd: primary });
+assert.equal(r.ok, false, 'nested worktree in ignored scratch blocks');
+assert.ok(fs.existsSync(path.join(nest2, '.playwright-mcp', 'inner', '.git')), 'nested worktree untouched');
+git(primary, 'worktree', 'remove', '--force', path.join(nest2, '.playwright-mcp', 'inner'));
+
+// 4e. local branch delete is conditional on the verified tip: a tip that moves mid-cleanup is kept
+const realGitBin = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+const shim = path.join(tmp, 'shim'); fs.mkdirSync(shim);
+fs.writeFileSync(path.join(shim, 'git'), `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "-D" ] || [ "$a" = "-d" ]; then ${realGitBin} -C ${primary} update-ref refs/heads/work/nest2 ${nest2Sha}; fi; done\nexec ${realGitBin} "$@"\n`, { mode: 0o755 });
+const savedPath = process.env.PATH; process.env.PATH = `${shim}${path.delimiter}${savedPath}`;
+r = cleanup({ pr: 5, cwd: primary });
+process.env.PATH = savedPath;
+assert.equal(r.ok, false); assert.match(r.error, /branch delete failed/);
+assert.equal(git(primary, 'rev-parse', 'work/nest2'), nest2Sha, 'moved tip is NOT deleted');
+
 // 5. strict argv: exactly one <number|url> + known flags
 assert.deepEqual(parseArgs(['42']), { dryRun: false, repo: undefined, pr: '42' });
 assert.deepEqual(parseArgs(['--dry-run', '--repo', 'o/r', 'https://github.com/o/r/pull/7']), { dryRun: true, repo: 'o/r', pr: 'https://github.com/o/r/pull/7' });

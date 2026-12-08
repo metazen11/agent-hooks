@@ -35,7 +35,17 @@ function worktrees(cwd) {
 function excusable(wtPath, line) {
   if (!(line.startsWith('??') || line.startsWith('!!'))) return false;
   const rel = line.slice(3).replace(/^"|"$/g, '');
-  return isToolScratch(rel) && !fs.existsSync(path.join(wtPath, rel, '.git'));
+  return isToolScratch(rel) && !hasNestedGit(path.join(wtPath, rel));
+}
+
+/** True if a `.git` file/dir exists at or anywhere beneath `p` (nested worktree or clone). Stops at the first hit; symlinks are not followed. */
+function hasNestedGit(p) {
+  let st;
+  try { st = fs.lstatSync(p); } catch { return false; }
+  if (path.basename(p) === '.git') return true;
+  if (!st.isDirectory()) return false;
+  for (const e of fs.readdirSync(p)) if (hasNestedGit(path.join(p, e))) return true;
+  return false;
 }
 
 /**
@@ -127,7 +137,7 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   if (localTip) {
     if (!dryRun) {
       if (tagTip() !== oid) return fail(`backup tag ${tag} missing; branch kept`);
-      const r = run('git', ['branch', '-D', branch], primary);
+      const r = run('git', ['update-ref', '-d', `refs/heads/${branch}`, oid], primary); // fails if the tip moved since verification
       if (!r.ok) return fail(`branch delete failed: ${r.err}`);
     }
     steps.push(`delete local branch ${branch}`);
