@@ -55,7 +55,10 @@ function ensureDir(dir) {
 }
 
 function symlink(src, dest) {
-    try { fs.unlinkSync(dest); } catch {}
+    let st = null;
+    try { st = fs.lstatSync(dest); } catch {}
+    if (st && !st.isSymbolicLink()) { warn(`${path.basename(dest)} exists and is not a symlink -- not replacing it`); return; }
+    if (st) fs.unlinkSync(dest);
     fs.symlinkSync(src, dest);
     ok(`${path.basename(dest)}  →  ${src}`);
 }
