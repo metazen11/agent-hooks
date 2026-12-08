@@ -726,9 +726,13 @@ function globDenial(cmd) {
     }
     const isGh = (t) => /^(\S*\/)?gh$/.test(t);
     const segs = scanWords(lines.join('\n'));
-    // Only a command that could form a gh PR call needs the strict rule: after quote/backslash stripping
-    // and continuation joining it must contain a pr/create/new/merge word. Everything else is ordinary work.
-    if (!segs.some((ws) => ws.some((w) => ['pr', 'create', 'new', 'merge'].includes(w.t)))) return null;
+    // The command-word rule applies only when a command word has a DYNAMIC BASENAME (unquoted
+    // glob/$/backtick/continuation after the last '/', e.g. `$(printf g)h` splits to `$`), since only
+    // then can the shell assemble `gh`. `$J/venv/bin/python` has a literal basename: ordinary work.
+    const dynBase = (w) => (w.glob || w.dollar || w.cont) && (w.cont || /[*?[\]$`]/.test(w.t.slice(w.t.lastIndexOf('/') + 1)));
+    const cmdWord = (ws) => ws.find((w) => !/^[A-Za-z_]\w*=/.test(w.t));
+    // Any unquoted glob anywhere (`env g* pr create`) also keeps the checks below active.
+    if (!segs.some((ws) => { const c = cmdWord(ws); return (c && dynBase(c)) || ws.some((w) => w.glob); })) return null;
     for (const words of segs) {
         const ci = words.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w.t));
         const cw = ci >= 0 ? words[ci] : null;

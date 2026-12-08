@@ -317,6 +317,19 @@ deny@@g\\n'h' pr create FFF
 deny@@'g'\\nh pr create FFF
 deny@@env g* pr create FFF
 allow@@git commit -m "why? because [x] *"
+deny@@$(printf g)h $(printf p)r $(printf cr)eate --base main --head x
+deny@@X=g; ${X}h ${Y:-p}r ${Z:-cr}eate --base main --head x
+deny@@`printf gh` `printf p`r `printf cr`eate --base main --head x
+deny@@$G $P $C --base main --head x
+deny@@g? p? cr?ate --base main --head x
+deny@@?h ?r ?reate --base main --head x
+deny@@[g]h [p]r [c]reate --base main --head x
+deny@@/usr/bin/g? [p]r
+deny@@$(command -v gh) p* c*
+deny@@g* p* c*
+deny@@cd /tmp && g? p? cr?ate --base main --head x
+deny@@$(printf g)h api repos/o/r/pulls -f base=main -f head=x
+deny@@$(which gh) pr create --base main --head x
 allow@@J=/x; $J/venv/bin/python -m pytest tests
 allow@@git -c credential.helper='!gh auth git-credential' fetch origin; for b in a b; do echo $b; done
 allow@@git -c credential.helper='!gh auth git-credential' fetch origin\nfor b in a b; do $b/x; done
