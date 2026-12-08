@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { scan, format } = require('./landing-report.js');
-const { cleanup, prFromCommand } = require('./post-merge-cleanup.js');
+const { cleanup, parseArgs } = require('./post-merge-cleanup.js');
 const { isToolScratch } = require('../lib/tool-scratch.js');
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'landing-test-')));
@@ -101,19 +101,39 @@ r = cleanup({ pr: 1, cwd: primary });
 assert.equal(r.ok, false); assert.match(r.error, /\.claude\/settings\.json/, '.claude/settings.json is not scratch');
 fs.unlinkSync(path.join(sq, '.claude', 'settings.json')); fs.rmdirSync(path.join(sq, '.claude'));
 
+// tracked edit inside a scratch-named dir is real work (scratch list excuses untracked only)
+fs.mkdirSync(path.join(sq, '.claude', 'worktrees'), { recursive: true });
+write(path.join(sq, '.claude', 'worktrees'), 'tracked.txt', 'v1\n');
+git(sq, 'add', '-f', '.claude/worktrees/tracked.txt'); git(sq, 'commit', '-qm', 'track scratch-named file');
+const sqSha2 = git(sq, 'rev-parse', 'HEAD');
+write(path.join(sq, '.claude', 'worktrees'), 'tracked.txt', 'v2 edited\n');
+// (branch tip moved: use matching merged head)
+pr({ headRefOid: sqSha2 });
+r = cleanup({ pr: 1, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /tracked\.txt/, 'tracked edit under scratch-named dir blocks');
+git(sq, 'checkout', '-q', '--', '.claude/worktrees/tracked.txt');
+// ignored file outside scratch blocks and is printed; ignored file inside scratch does not
+write(sq, '.gitignore', 'secret.env\n'); git(sq, 'add', '.gitignore'); git(sq, 'commit', '-qm', 'ignore');
+const sqSha3 = git(sq, 'rev-parse', 'HEAD'); pr({ headRefOid: sqSha3 });
+write(sq, 'secret.env', 'KEEP=me\n');
+r = cleanup({ pr: 1, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /secret\.env/, 'ignored non-scratch file blocks and is printed');
+fs.unlinkSync(path.join(sq, 'secret.env'));
+
 // 3b. refuses to remove the checkout it is run from
 r = cleanup({ pr: 1, cwd: sq });
 assert.equal(r.ok, false); assert.match(r.error, /primary checkout/);
 
 // 4. dry run changes nothing; real run tags, removes worktree + branch + remote
 git(primary, 'push', '-q', 'origin', 'work/squashed');
+pr({ headRefOid: sqSha3 });
 r = cleanup({ pr: 1, cwd: primary, dryRun: true });
 assert.equal(r.ok, true, r.error); assert.ok(fs.existsSync(sq));
 r = cleanup({ pr: 1, cwd: primary });
 assert.equal(r.ok, true, r.error);
 assert.ok(!fs.existsSync(sq), 'worktree removed');
 assert.equal(git(primary, 'branch', '--list', 'work/squashed'), '', 'local branch deleted');
-assert.equal(git(primary, 'rev-parse', 'refs/tags/backup/work/squashed-final'), sqSha, 'backup tag at branch head');
+assert.equal(git(primary, 'rev-parse', 'refs/tags/backup/work/squashed-final'), sqSha3, 'backup tag at branch head');
 assert.equal(git(primary, 'ls-remote', '--heads', 'origin', 'work/squashed'), '', 'remote branch deleted');
 assert.equal(cleanup({ pr: 1, cwd: primary }).ok, true, 'idempotent');
 assert.deepEqual(scan(primary).prunable, []);
@@ -138,13 +158,11 @@ r = cleanup({ pr: 3, cwd: primary });
 assert.equal(r.ok, false); assert.match(r.error, /ls-remote failed/);
 fs.renameSync(`${origin}.down`, origin);
 
-// 5. hook command parsing + scratch list
-assert.deepEqual(prFromCommand('gh pr merge 42 --squash'), { repo: undefined, pr: '42' });
-assert.deepEqual(prFromCommand('gh pr merge --squash 7 --match-head-commit abc'), { repo: undefined, pr: '7' });
-for (const c of ['cd ../other && gh pr merge 42', 'gh -R o/r pr merge 42', 'gh pr merge 42 --repo o/r']) assert.equal(prFromCommand(c), null, c);
-assert.equal(prFromCommand('gh pr merge --squash'), null, 'bare merge (current branch) is not parsed');
-assert.equal(prFromCommand('gh pr view 42'), null);
-for (const c of ['echo gh pr merge 42', '# gh pr merge 42', 'cat <<EOF\ngh pr merge 42\nEOF', 'gh pr merge 42; rm -rf x', 'echo $(gh pr merge 42)']) assert.equal(prFromCommand(c), null, c);
+// 5. strict argv: exactly one <number|url> + known flags
+assert.deepEqual(parseArgs(['42']), { dryRun: false, repo: undefined, pr: '42' });
+assert.deepEqual(parseArgs(['--dry-run', '--repo', 'o/r', 'https://github.com/o/r/pull/7']), { dryRun: true, repo: 'o/r', pr: 'https://github.com/o/r/pull/7' });
+for (const bad of [[], ['1', '2'], ['--squash', '1'], ['--repo'], ['--repo', 'nope', '1'], ['feature-branch'], ['--match-head-commit', 'abc', '1']]) assert.equal(parseArgs(bad), null, bad.join(' '));
+
 for (const p of ['.playwright-mcp/a.png', '.git-scratch-x', '.remember/m', '.claude/worktrees/s.json']) assert.ok(isToolScratch(p), p);
 for (const p of ['.claude/settings.json', 'src/.claude/x', 'playwright-mcp/a', 'a.txt', '.git-scratchy']) assert.ok(!isToolScratch(p), p);
 

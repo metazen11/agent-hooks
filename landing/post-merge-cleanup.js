@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
- * post-merge-cleanup - run AFTER a squash merge of a PR.
+ * post-merge-cleanup - the explicit step to run right after the squash merge of a PR (no auto-trigger: nothing parses merge commands).
  *
  *   node post-merge-cleanup.js <pr-number|url> [--repo owner/name] [--dry-run]   (CLI; run from the PRIMARY checkout)
- *   PostToolUse(Bash) hook mode (no args, JSON on stdin): fires after a `gh pr merge <pr>` command.
  *
  * Steps (each refuses rather than guesses):
  *   1. PR must be MERGED (queried from GitHub, not assumed).
@@ -31,11 +30,17 @@ function worktrees(cwd) {
   })).filter(w => w.path);
 }
 
-/** Non-scratch uncommitted/untracked porcelain lines of a checkout. Throws if status is unreadable. */
+/**
+ * Porcelain lines that block removal. The scratch list excuses only UNTRACKED (`??`) or IGNORED (`!!`) paths; any tracked
+ * change (even inside a scratch-named dir) and any ignored file outside the scratch list blocks. Throws if status is unreadable.
+ */
 function realWork(wtPath) {
-  const r = run('git', ['status', '--porcelain', '--untracked-files=all'], wtPath);
+  const r = run('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], wtPath);
   if (!r.ok) throw new Error(`cannot read status of ${wtPath}: ${r.err}`);
-  return r.out.split('\n').filter(Boolean).filter(l => !isToolScratch(l.slice(3).replace(/^"|"$/g, '').split(' -> ').pop()));
+  return r.out.split('\n').filter(Boolean).filter(l => {
+    const untrackedOrIgnored = l.startsWith('??') || l.startsWith('!!');
+    return !(untrackedOrIgnored && isToolScratch(l.slice(3).replace(/^"|"$/g, '')));
+  });
 }
 
 const TRUNKS = ['main', 'master', 'dev', 'develop'];
@@ -123,38 +128,28 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   return { ok: true, steps };
 }
 
-/** PR argument of a `gh pr merge` command, or null (a bare merge targets the current branch: not parsed, no cleanup). */
-function prFromCommand(cmd) {
-  // Structural: a single-line command that IS the merge, run in the hook's own cwd. A `cd`, -R/--repo or any chaining would
-  // change which repo the PR number means, so those are not parsed (no cleanup; the CLI is the explicit path).
-  if (typeof cmd !== 'string' || /[\n#`$;&|<>]|\s(-R|--repo)\b/.test(cmd)) return null;
-  const m = /^\s*gh\s+pr\s+merge\s+(?:\S+\s+)*?(\d+|https?:\/\/\S+)(?:\s.*)?$/.exec(cmd);
-  return m ? { repo: undefined, pr: m[1] } : null;
-}
+const PR_ARG = /^(\d+|https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\d*\/?\d*)$/;
 
-function hookMain() {
-  let input = {};
-  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { return; }
-  if (input.tool_response && input.tool_response.is_error) return;
-  const target = prFromCommand(input.tool_input && input.tool_input.command);
-  if (!target) return;
-  const res = cleanup({ ...target, cwd: input.cwd || process.cwd() });
-  const msg = res.ok
-    ? `post-merge-cleanup: ${res.steps.join('; ') || 'nothing to clean'}`
-    : `post-merge-cleanup skipped: ${res.error}. Run it from the primary checkout: node <hooks>/landing/post-merge-cleanup.js ${target.pr}`;
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: msg } }));
+/** Strict: exactly one positional <number|url> plus --dry-run and --repo <owner/name>; anything else is a usage error. */
+function parseArgs(argv) {
+  const out = { dryRun: false, repo: undefined, pr: undefined };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--dry-run') out.dryRun = true;
+    else if (a === '--repo') { out.repo = argv[++i]; if (!/^[^/\s]+\/[^/\s]+$/.test(out.repo || '')) return null; }
+    else if (a.startsWith('-') || out.pr !== undefined || !PR_ARG.test(a)) return null;
+    else out.pr = a;
+  }
+  return out.pr === undefined ? null : out;
 }
 
 function cliMain(argv) {
-  const dryRun = argv.includes('--dry-run');
-  const ri = argv.indexOf('--repo');
-  const repo = ri >= 0 ? argv[ri + 1] : undefined;
-  const pr = argv.find((a, i) => !a.startsWith('--') && i !== ri + 1);
-  if (!pr) { console.error('usage: post-merge-cleanup.js <pr-number|url> [--repo owner/name] [--dry-run]'); process.exit(2); }
-  const res = cleanup({ pr, repo, dryRun });
-  for (const s of res.steps) console.log(`${dryRun ? 'would ' : ''}${s}`);
+  const args = parseArgs(argv);
+  if (!args) { console.error('usage: post-merge-cleanup.js <pr-number|url> [--repo owner/name] [--dry-run]'); process.exit(2); }
+  const res = cleanup(args);
+  for (const s of res.steps) console.log(`${args.dryRun ? 'would ' : ''}${s}`);
   if (!res.ok) { console.error(res.error); process.exit(1); }
 }
 
-if (require.main === module) process.argv.length > 2 ? cliMain(process.argv.slice(2)) : hookMain();
-module.exports = { cleanup, prFromCommand, realWork, repoFromUrl };
+if (require.main === module) cliMain(process.argv.slice(2));
+module.exports = { cleanup, realWork, repoFromUrl, parseArgs };

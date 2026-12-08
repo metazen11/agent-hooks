@@ -8,8 +8,7 @@
 //    node install.js --uninstall  # remove symlink + settings entry
 //
 //  Symlinks landing-report.js + post-merge-cleanup.js into ~/.claude/hooks/ and adds
-//  SessionStart + PostToolUse(Bash) entries to ~/.claude/settings.json. After install,
-//  a gh PR merge is followed by worktree/branch cleanup.
+//  a SessionStart entry to ~/.claude/settings.json. post-merge-cleanup.js is an explicit command, not a hook.
 //
 // ─────────────────────────────────────────────────────────────
 
@@ -29,10 +28,6 @@ const TARGETS = {
             {
                 event: 'SessionStart',
                 entry: { hooks: [{ type: 'command', command: 'node ~/.claude/hooks/landing-report.js', timeout: 30 }] },
-            },
-            {
-                event: 'PostToolUse',
-                entry: { matcher: 'Bash', hooks: [{ type: 'command', command: 'node ~/.claude/hooks/post-merge-cleanup.js', timeout: 60 }] },
             },
         ],
     },
@@ -149,7 +144,7 @@ function install() {
     console.log('');
     console.log('─'.repeat(40));
     console.log('  Done. Restart Claude Code to activate.');
-    console.log('  SessionStart lists unlanded/prunable worktrees; merging a PR triggers post-merge cleanup.');
+    console.log('  SessionStart lists unlanded/prunable worktrees. After a squash merge run: node ~/.claude/hooks/post-merge-cleanup.js <pr>');
     console.log('');
 }
 
