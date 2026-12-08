@@ -79,7 +79,7 @@ function worktreeEntries(common) {
     const heads = lines.filter(line => line.startsWith('HEAD '));
     if (wt.length !== 1 || !path.isAbsolute(wt[0].slice(9)) || heads.length !== 1 || !/^[0-9a-f]{40,64}$/i.test(heads[0].slice(5))) return null;
     if (lines.some(line => line && !/^(worktree |HEAD |branch |detached|bare|locked|prunable)/.test(line))) return null;
-    records.push({ path: wt[0].slice(9), head: heads[0].slice(5) });
+    records.push({ path: wt[0].slice(9), head: heads[0].slice(5), detached: lines.includes('detached') });
   }
   const paths = records.map(record => record.path);
   if (new Set(paths).size !== paths.length) return null;
@@ -165,13 +165,42 @@ function landingGuidance(target) {
   return `For this legacy two-trunk repository, after the checkout is clean, run /reconcile to ${branch}.`;
 }
 
+/** Null when the checkout's HEAD is provably on the trunk; else a reason string. Unprovable => unresolved (fail closed). */
+function unlandedReason(entry, target) {
+  const ahead = runGit(['-C', entry.path, 'rev-list', '--count', `${target}..HEAD`], entry.path);
+  if (!/^\d+$/.test(ahead || '')) return `${entry.path} (unlanded status unavailable)`;
+  if (Number(ahead) === 0) return null;
+  const landed = landedOnIntegration(entry.path, target, Number(ahead));
+  if (landed === null) return `${entry.path} (landing status unavailable)`;
+  return landed ? null : `${entry.path} (${ahead} commit(s) not verified on ${target})`;
+}
+
+/**
+ * The merge queue's two permanent checkouts are infrastructure, not work. Exempt ONLY by what git can prove, never by a
+ * marker the checkout's owner could write: realpath is exactly <repo>/.claude/worktrees/{merge-queue,queue-runner} (so a
+ * symlink to it does not qualify), HEAD is detached, HEAD is landed on the trunk, and the checkout is clean (nothing to lose).
+ */
+function isExemptQueueCheckout(primary, entry, target) {
+  if (!entry.detached) return false;
+  try {
+    const base = path.join(fs.realpathSync(primary), '.claude', 'worktrees');
+    const real = fs.realpathSync(entry.path);
+    if (real !== path.join(base, 'merge-queue') && real !== path.join(base, 'queue-runner')) return false;
+  } catch { return false; }
+  // Uncommitted/untracked work would be hidden from the cap; an unreadable status is NOT clean (fail closed).
+  if (runGit(['-C', entry.path, 'status', '--porcelain', '--untracked-files=all'], entry.path) !== '') return false;
+  return unlandedReason(entry, target) === null;
+}
+
 function worktreeAdmission(common) {
   const entries = worktreeEntries(common);
   if (!entries) return 'Cannot reliably inspect linked worktrees; creation is denied.';
-  if (entries.length >= CAP) return `Worktree cap reached (${entries.length}/${CAP}) for this repository.`;
   const target = integrationRef(common);
+  const exempt = new Set(target ? entries.slice(1).filter(entry => isExemptQueueCheckout(entries[0].path, entry, target)) : []);
+  const counted = entries.length - exempt.size;
+  if (counted >= CAP) return `Worktree cap reached (${counted}/${CAP}) for this repository.`;
   if (!target) return 'Cannot verify this repository’s authorized integration trunk from current origin refs and policy; inspect origin and the committed policy read-only, then retry only after they are unambiguous.';
-  const nonPrimary = entries.slice(1);
+  const nonPrimary = entries.slice(1).filter(entry => !exempt.has(entry));
   if (!nonPrimary.length) return null;
   const unresolved = [];
   for (const entry of nonPrimary) {
@@ -181,13 +210,8 @@ function worktreeAdmission(common) {
       continue;
     }
     if (status) unresolved.push(`${entry.path} (dirty)`);
-    const ahead = runGit(['-C', entry.path, 'rev-list', '--count', `${target}..HEAD`], entry.path);
-    if (!/^\d+$/.test(ahead || '')) unresolved.push(`${entry.path} (unlanded status unavailable)`);
-    else if (Number(ahead) > 0) {
-      const landed = landedOnIntegration(entry.path, target, Number(ahead));
-      if (landed === null) unresolved.push(`${entry.path} (landing status unavailable)`);
-      else if (!landed) unresolved.push(`${entry.path} (${ahead} commit(s) not verified on ${target})`);
-    }
+    const reason = unlandedReason(entry, target);
+    if (reason) unresolved.push(reason);
   }
   return unresolved.length
     ? `Unresolved worktrees block creation: ${unresolved.join('; ')}. Preserve and resolve dirty changes first; inspect unavailable status or origin policy read-only. Once relevant checkouts are clean and origin policy is verified, ${landingGuidance(target)} Resolve CI/review/audit/conflict blockers; remove only a verified merged, clean, inactive checkout.`
@@ -740,7 +764,14 @@ if (require.main === module) {
   try { main(); }
   catch (error) {
     if (error.denied) process.exitCode = 0;
-    else { process.stderr.write(`worktree-cap: ${error.message}\n`); process.exitCode = error.exitCode || 2; }
+    else {
+      process.stderr.write(`worktree-cap: ${error.message}\n`);
+      // Fail closed (agent-hooks#68): an internal error on a PreToolUse path must DENY, never fall through to allow.
+      if (['codex', 'claude-pretool'].includes(process.argv[2])) {
+        process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `worktree-cap internal error (${String(error.message).replace(/[^\x20-\x7e]/g, '?').slice(0, 200)}); worktree creation is denied. Fix: inspect the hook's stderr and the state dir (XDG_STATE_HOME).` } }));
+      }
+      process.exitCode = error.exitCode || 2;
+    }
   }
 }
 
