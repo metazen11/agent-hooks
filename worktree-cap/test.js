@@ -384,6 +384,10 @@ try {
   addDetached('queue-runner');
   assert.equal(worktreeAdmission(qcommon), null, 'landed detached checkouts at the exact queue paths are not counted (6 entries, 4 counted)');
   const capDenied = /Worktree cap reached \(5\/5\)/;
+  fs.writeFileSync(path.join(wtDir, 'merge-queue', 'dirty.txt'), 'uncommitted\n');
+  assert.match(worktreeAdmission(qcommon) || '', capDenied, 'a landed detached queue checkout with untracked work is counted, not exempt');
+  fs.unlinkSync(path.join(wtDir, 'merge-queue', 'dirty.txt'));
+  assert.equal(worktreeAdmission(qcommon), null, 'clean again: exempt');
 
   dropWt('queue-runner');
   addDetached('forged');

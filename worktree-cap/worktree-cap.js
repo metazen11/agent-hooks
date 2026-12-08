@@ -178,7 +178,7 @@ function unlandedReason(entry, target) {
 /**
  * The merge queue's two permanent checkouts are infrastructure, not work. Exempt ONLY by what git can prove, never by a
  * marker the checkout's owner could write: realpath is exactly <repo>/.claude/worktrees/{merge-queue,queue-runner} (so a
- * symlink to it does not qualify), HEAD is detached, and HEAD is landed on the trunk (nothing to lose).
+ * symlink to it does not qualify), HEAD is detached, HEAD is landed on the trunk, and the checkout is clean (nothing to lose).
  */
 function isExemptQueueCheckout(primary, entry, target) {
   if (!entry.detached) return false;
@@ -187,6 +187,8 @@ function isExemptQueueCheckout(primary, entry, target) {
     const real = fs.realpathSync(entry.path);
     if (real !== path.join(base, 'merge-queue') && real !== path.join(base, 'queue-runner')) return false;
   } catch { return false; }
+  // Uncommitted/untracked work would be hidden from the cap; an unreadable status is NOT clean (fail closed).
+  if (runGit(['-C', entry.path, 'status', '--porcelain', '--untracked-files=all'], entry.path) !== '') return false;
   return unlandedReason(entry, target) === null;
 }
 
