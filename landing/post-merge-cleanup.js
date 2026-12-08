@@ -43,7 +43,8 @@ function realWork(wtPath) {
   });
 }
 
-const TRUNKS = ['main', 'master', 'dev', 'develop'];
+// Same policy (env + default) as git-session's protectedBranches.
+const TRUNKS = (process.env.GIT_HOOK_PROTECTED_BRANCHES || 'main,master,dev,develop,staging').split(',');
 
 /** "owner/repo" from a github remote or PR URL (https or ssh), lowercased; null if not parseable. */
 function repoFromUrl(u) {

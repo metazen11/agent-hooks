@@ -74,7 +74,7 @@ const refuses = (re, o, label) => {
 refuses(/not MERGED/, { state: 'OPEN' }, 'open PR');
 refuses(/cross-repository/, { isCrossRepository: true }, 'fork PR');
 refuses(/does not match origin/, { url: 'https://github.com/evil/other/pull/1' }, 'other repo');
-for (const b of ['main', 'dev', 'master']) refuses(/trunk/, { headRefName: b }, `trunk branch ${b}`);
+for (const b of ['main', 'dev', 'master', 'staging']) refuses(/trunk/, { headRefName: b }, `trunk branch ${b}`);
 refuses(/trunk/, { baseRefName: 'work/squashed' }, 'head equals base');
 refuses(/not the merged head/, { headRefOid: 'a'.repeat(40) }, 'local tip != merged head');
 pr();
