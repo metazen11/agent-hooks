@@ -158,6 +158,23 @@ r = cleanup({ pr: 3, cwd: primary });
 assert.equal(r.ok, false); assert.match(r.error, /ls-remote failed/);
 fs.renameSync(`${origin}.down`, origin);
 
+// 4c. nested worktree under a scratch-named path must block plain removal (it is real work, not scratch)
+const nest = addWt('nest');
+git(nest, 'commit', '--allow-empty', '-qm', 'n');
+const nestSha = git(nest, 'rev-parse', 'HEAD');
+fs.mkdirSync(path.join(nest, '.claude'), { recursive: true });
+git(primary, 'worktree', 'add', '-q', '-b', 'work/inner', path.join(nest, '.claude', 'worktrees', 'inner'), 'origin/main');
+pr({ headRefName: 'work/nest', headRefOid: nestSha });
+r = cleanup({ pr: 4, cwd: primary });
+assert.equal(r.ok, false, 'nested worktree blocks'); assert.match(r.error, /inner/);
+assert.ok(fs.existsSync(path.join(nest, '.claude', 'worktrees', 'inner', '.git')), 'nested worktree untouched');
+assert.ok(git(primary, 'branch', '--list', 'work/nest') !== '', 'branch kept');
+git(primary, 'worktree', 'remove', '--force', path.join(nest, '.claude', 'worktrees', 'inner'));
+// scratch-only (untracked + ignored scratch) is cleared and then removed with a PLAIN remove
+fs.mkdirSync(path.join(nest, '.playwright-mcp')); write(path.join(nest, '.playwright-mcp'), 'a.png', 'x');
+r = cleanup({ pr: 4, cwd: primary });
+assert.equal(r.ok, true, r.error); assert.ok(!fs.existsSync(nest), 'scratch-only worktree removed');
+
 // 5. strict argv: exactly one <number|url> + known flags
 assert.deepEqual(parseArgs(['42']), { dryRun: false, repo: undefined, pr: '42' });
 assert.deepEqual(parseArgs(['--dry-run', '--repo', 'o/r', 'https://github.com/o/r/pull/7']), { dryRun: true, repo: 'o/r', pr: 'https://github.com/o/r/pull/7' });

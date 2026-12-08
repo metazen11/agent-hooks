@@ -13,6 +13,7 @@
  */
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { isToolScratch } = require('../lib/tool-scratch.js');
 
@@ -30,6 +31,13 @@ function worktrees(cwd) {
   })).filter(w => w.path);
 }
 
+/** A status line the scratch list may excuse/delete: untracked or ignored, on the list, and NOT a nested repo/worktree (has .git). */
+function excusable(wtPath, line) {
+  if (!(line.startsWith('??') || line.startsWith('!!'))) return false;
+  const rel = line.slice(3).replace(/^"|"$/g, '');
+  return isToolScratch(rel) && !fs.existsSync(path.join(wtPath, rel, '.git'));
+}
+
 /**
  * Porcelain lines that block removal. The scratch list excuses only UNTRACKED (`??`) or IGNORED (`!!`) paths; any tracked
  * change (even inside a scratch-named dir) and any ignored file outside the scratch list blocks. Throws if status is unreadable.
@@ -37,13 +45,18 @@ function worktrees(cwd) {
 function realWork(wtPath) {
   const r = run('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], wtPath);
   if (!r.ok) throw new Error(`cannot read status of ${wtPath}: ${r.err}`);
-  return r.out.split('\n').filter(Boolean).filter(l => {
-    const untrackedOrIgnored = l.startsWith('??') || l.startsWith('!!');
-    return !(untrackedOrIgnored && isToolScratch(l.slice(3).replace(/^"|"$/g, '')));
-  });
+  return r.out.split('\n').filter(Boolean).filter(l => !excusable(wtPath, l));
 }
 
 // Same policy (env + default) as git-session's protectedBranches.
+/** Delete ONLY untracked/ignored paths on the scratch list (never --force the worktree itself). */
+function clearScratch(wtPath) {
+  const r = run('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], wtPath);
+  for (const l of r.out.split('\n')) {
+    if (excusable(wtPath, l)) fs.rmSync(path.join(wtPath, l.slice(3).replace(/^"|"$/g, '')), { recursive: true, force: true });
+  }
+}
+
 const TRUNKS = (process.env.GIT_HOOK_PROTECTED_BRANCHES || 'main,master,dev,develop,staging').split(',');
 
 /** "owner/repo" from a github remote or PR URL (https or ssh), lowercased; null if not parseable. */
@@ -105,7 +118,8 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   }
   if (wt) {
     if (!dryRun) {
-      const r = run('git', ['worktree', 'remove', '--force', wt.path], primary); // --force: only tool scratch remains (checked above)
+      if (real(wt.path)) clearScratch(wt.path);
+      const r = run('git', ['worktree', 'remove', wt.path], primary); // plain remove: git itself refuses any remaining modified/untracked/nested content
       if (!r.ok) return fail(`worktree remove failed: ${r.err}`);
     }
     steps.push(`remove worktree ${wt.path}`);

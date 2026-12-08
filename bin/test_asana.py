@@ -34,9 +34,9 @@ def run(argv, env=None, keychain=None, urlopen=None):
 
 class TokenTests(unittest.TestCase):
     def test_token_from_keychain(self):
-        rc, _, _, sp, uo = run(["me"])
+        rc, _, _, sp, uo = run(["me"], env={"USER": "tester"})
         self.assertEqual(rc, 0)
-        self.assertEqual(sp.call_args[0][0], ["security", "find-generic-password", "-s", "asana-pat", "-w"])
+        self.assertEqual(sp.call_args[0][0], ["security", "find-generic-password", "-s", "asana-pat", "-a", "tester", "-w"])
         self.assertEqual(uo.call_args[0][0].get_header("Authorization"), "Bearer " + SECRET)
 
     def test_keychain_service_override(self):

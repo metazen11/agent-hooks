@@ -21,7 +21,7 @@ class AsanaError(Exception):
 def token():
     svc = os.environ.get("ASANA_KEYCHAIN_SERVICE", "asana-pat")
     try:  # token goes to stdout of `security`, never into our argv
-        r = subprocess.run(["security", "find-generic-password", "-s", svc, "-w"],
+        r = subprocess.run(["security", "find-generic-password", "-s", svc, "-a", os.environ.get("USER", ""), "-w"],
                            capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
