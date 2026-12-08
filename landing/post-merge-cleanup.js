@@ -38,17 +38,43 @@ function realWork(wtPath) {
   return r.out.split('\n').filter(Boolean).filter(l => !isToolScratch(l.slice(3).replace(/^"|"$/g, '').split(' -> ').pop()));
 }
 
+const TRUNKS = ['main', 'master', 'dev', 'develop'];
+
+/** "owner/repo" from a github remote or PR URL (https or ssh), lowercased; null if not parseable. */
+function repoFromUrl(u) {
+  const m = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?(?:\/pull\/\d+)?\/?$/i.exec((u || '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
 /** @returns {{ok: boolean, steps: string[], error?: string}} */
 function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   const steps = [];
   const fail = error => ({ ok: false, steps, error });
-  const view = run('gh', ['pr', 'view', String(pr), ...(repo ? ['-R', repo] : []), '--json', 'state,headRefName'], cwd);
+  const view = run('gh', ['pr', 'view', String(pr), ...(repo ? ['-R', repo] : []), '--json',
+    'state,headRefName,headRefOid,isCrossRepository,baseRefName,url'], cwd);
   if (!view.ok) return fail(`cannot read PR ${pr}: ${view.err}`);
-  const { state, headRefName: branch } = JSON.parse(view.out);
+  let info;
+  try { info = JSON.parse(view.out); } catch { return fail('unparseable PR response'); }
+  const { state, headRefName: branch, headRefOid: oid, baseRefName: base } = info;
   if (state !== 'MERGED') return fail(`PR ${pr} is ${state}, not MERGED; nothing removed`);
+  // The branch name comes from the PR (untrusted): bind it to THIS repo, a same-repo head, and the exact merged commit.
+  if (info.isCrossRepository) return fail('PR head is in a fork (cross-repository); refusing to touch local branches');
   const all = worktrees(cwd);
   if (!all.length) return fail('not inside a git repository');
   const primary = all[0].path;
+  const originRepo = repoFromUrl(run('git', ['config', '--get', 'remote.origin.url'], primary).out);
+  const prRepo = repoFromUrl(info.url);
+  if (!originRepo || !prRepo || originRepo !== prRepo) return fail(`PR repository (${prRepo}) does not match origin (${originRepo}); refusing`);
+  if (repo && repo.toLowerCase() !== originRepo) return fail(`--repo ${repo} does not match origin (${originRepo}); refusing`);
+  const originHead = run('git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], primary).out.replace(/^origin\//, '');
+  if ([...TRUNKS, base, originHead].includes(branch)) return fail(`PR head '${branch}' is a trunk/default branch; refusing to delete it`);
+  if (!/^[0-9a-f]{40,64}$/i.test(oid || '')) return fail('PR head commit unknown');
+  const tip = ref => { const r = run('git', ['rev-parse', '--verify', '-q', ref], primary); return r.ok ? r.out : null; };
+  const localTip = tip(`refs/heads/${branch}`);
+  if (localTip && localTip !== oid) return fail(`local ${branch} (${localTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
+  const ls = run('git', ['ls-remote', '--heads', 'origin', branch], primary);
+  const remoteTip = ls.ok && ls.out ? ls.out.split(/\s+/)[0] : null;
+  if (remoteTip && remoteTip !== oid) return fail(`origin/${branch} (${remoteTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
   const wt = all.find(w => w.branch === branch);
   if (wt && fs.realpathSync(wt.path) === fs.realpathSync(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
     return fail(`run from the primary checkout (${primary}), not from the worktree being removed (${wt.path})`);
@@ -58,12 +84,12 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
     try { dirty = realWork(wt.path); } catch (e) { return fail(e.message); }
     if (dirty.length) return fail(`worktree ${wt.path} has uncommitted/untracked work; not removing:\n${dirty.join('\n')}`);
   }
-  const hasLocal = run('git', ['rev-parse', '--verify', '-q', `refs/heads/${branch}`], primary).ok;
   const tag = `backup/${branch}-final`;
-  const tagExists = () => run('git', ['rev-parse', '--verify', '-q', `refs/tags/${tag}`], primary).ok;
-  if (hasLocal) {
-    if (!dryRun && !tagExists()) {
-      const t = run('git', ['tag', tag, `refs/heads/${branch}`], primary);
+  const tagTip = () => tip(`refs/tags/${tag}^{commit}`);
+  if (localTip) {
+    if (tagTip() && tagTip() !== localTip) return fail(`${tag} already exists at a different commit; refusing (move it aside first)`);
+    if (!dryRun && !tagTip()) {
+      const t = run('git', ['tag', tag, localTip], primary);
       if (!t.ok) return fail(`cannot tag ${tag}: ${t.err}`);
     }
     steps.push(`tag ${tag}`);
@@ -75,15 +101,15 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
     }
     steps.push(`remove worktree ${wt.path}`);
   }
-  if (hasLocal) {
+  if (localTip) {
     if (!dryRun) {
-      if (!tagExists()) return fail(`backup tag ${tag} missing; branch kept`);
+      if (tagTip() !== localTip) return fail(`backup tag ${tag} missing; branch kept`);
       const r = run('git', ['branch', '-D', branch], primary);
       if (!r.ok) return fail(`branch delete failed: ${r.err}`);
     }
     steps.push(`delete local branch ${branch}`);
   }
-  if (run('git', ['ls-remote', '--exit-code', '--heads', 'origin', branch], primary).ok) {
+  if (remoteTip) {
     if (!dryRun) {
       const r = run('git', ['push', 'origin', '--delete', branch], primary);
       if (!r.ok) return fail(`remote delete failed: ${r.err}`);
@@ -95,13 +121,16 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
 
 /** PR argument of a `gh pr merge` command, or null (a bare merge targets the current branch: not parsed, no cleanup). */
 function prFromCommand(cmd) {
-  const m = /(?:^|[\s;&|])gh\s+(?:-R\s+(\S+)\s+)?pr\s+merge\s+(?:[^\n;&|]*?\s)?(\d+|https?:\/\/\S+)/.exec(cmd || '');
+  // Structural: a single-line command that IS the merge (optionally after `cd <dir> &&`); echo/comment/heredoc text never matches.
+  if (typeof cmd !== 'string' || /[\n#`$]/.test(cmd)) return null;
+  const m = /^\s*(?:cd\s+\S+\s*&&\s*)?gh\s+(?:-R\s+(\S+)\s+)?pr\s+merge\s+(?:[^;&|]*?\s)?(\d+|https?:\/\/\S+)(?:\s[^;&|]*)?$/.exec(cmd);
   return m ? { repo: m[1], pr: m[2] } : null;
 }
 
 function hookMain() {
   let input = {};
   try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { return; }
+  if (input.tool_response && input.tool_response.is_error) return;
   const target = prFromCommand(input.tool_input && input.tool_input.command);
   if (!target) return;
   const res = cleanup({ ...target, cwd: input.cwd || process.cwd() });
@@ -123,4 +152,4 @@ function cliMain(argv) {
 }
 
 if (require.main === module) process.argv.length > 2 ? cliMain(process.argv.slice(2)) : hookMain();
-module.exports = { cleanup, prFromCommand, realWork };
+module.exports = { cleanup, prFromCommand, realWork, repoFromUrl };

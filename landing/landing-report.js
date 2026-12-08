@@ -19,8 +19,15 @@ function git(cwd, args) {
   return r.error || r.status !== 0 ? null : r.stdout.trim();
 }
 
-/** origin/HEAD target, else first existing origin/<trunk>. */
+/** Two-trunk repo (origin/dev|develop exists, no single-trunk marker on origin/main|master): that integration trunk; else origin/HEAD, else main/master. */
 function trunkRef(root) {
+  const has = r => git(root, ['rev-parse', '--verify', '-q', `${r}^{commit}`]) !== null;
+  const prod = ['main', 'master'].find(b => has(`origin/${b}`));
+  const marker = prod && git(root, ['show', `origin/${prod}:.reconcile-gate.json`]);
+  if (!(marker && /"model"\s*:\s*"single-trunk"/.test(marker))) {
+    const integ = ['dev', 'develop'].find(b => has(`origin/${b}`));
+    if (integ) return `origin/${integ}`;
+  }
   const head = git(root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
   if (head) return head;
   return TRUNKS.map(t => `origin/${t}`).find(r => git(root, ['rev-parse', '--verify', '-q', `${r}^{commit}`]) !== null) || null;

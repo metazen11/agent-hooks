@@ -22,7 +22,7 @@ const write = (dir, f, c) => fs.writeFileSync(path.join(dir, f), c);
 // Fake `gh`: `pr view <n>` answers from $FAKE_PR_STATE / $FAKE_PR_BRANCH.
 const bin = path.join(tmp, 'bin');
 fs.mkdirSync(bin);
-fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\necho "{\\"state\\":\\"$FAKE_PR_STATE\\",\\"headRefName\\":\\"$FAKE_PR_BRANCH\\"}"\n', { mode: 0o755 });
+fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nprintf "%s" "$FAKE_PR_JSON"\n', { mode: 0o755 });
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 
 // ── fixture: bare origin + primary + worktrees ───────────────
@@ -32,7 +32,8 @@ git(tmp, 'init', '-q', '--bare', '--initial-branch=main', origin);
 git(tmp, 'init', '-q', '--initial-branch=main', primary);
 write(primary, 'seed.txt', 'seed\n');
 git(primary, 'add', '.'); git(primary, 'commit', '-qm', 'seed');
-git(primary, 'remote', 'add', 'origin', origin);
+git(primary, 'remote', 'add', 'origin', 'https://github.com/test/repo.git');
+git(primary, 'config', `url.${origin}.insteadOf`, 'https://github.com/test/repo.git');
 git(primary, 'push', '-q', '-u', 'origin', 'main');
 const wtDir = path.join(primary, '.claude', 'worktrees');
 fs.mkdirSync(wtDir, { recursive: true });
@@ -60,22 +61,45 @@ const text = format(s);
 assert.match(text, /unlanded .*unmerged.*\+1 commits/);
 assert.match(text, /prunable .*squashed.*squash-landed/);
 
-// 2. cleanup refuses an unmerged PR
-process.env.FAKE_PR_BRANCH = 'work/squashed';
-process.env.FAKE_PR_STATE = 'OPEN';
-let r = cleanup({ pr: 1, cwd: primary });
-assert.equal(r.ok, false); assert.match(r.error, /not MERGED/);
-assert.ok(fs.existsSync(sq), 'OPEN PR: worktree untouched');
+// 2. cleanup guards. The PR record comes from GitHub and is untrusted: bind it to this repo, a same-repo head, the merged commit.
+const sqSha = git(primary, 'rev-parse', 'work/squashed');
+const pr = (o = {}) => { process.env.FAKE_PR_JSON = JSON.stringify({ state: 'MERGED', headRefName: 'work/squashed', headRefOid: sqSha,
+  isCrossRepository: false, baseRefName: 'main', url: 'https://github.com/test/repo/pull/1', ...o }); };
+const refuses = (re, o, label) => {
+  pr(o);
+  const r = cleanup({ pr: 1, cwd: primary });
+  assert.equal(r.ok, false, label); assert.match(r.error, re, label);
+  assert.ok(fs.existsSync(sq) && git(primary, 'branch', '--list', 'work/squashed') !== '', `${label}: nothing removed`);
+};
+refuses(/not MERGED/, { state: 'OPEN' }, 'open PR');
+refuses(/cross-repository/, { isCrossRepository: true }, 'fork PR');
+refuses(/does not match origin/, { url: 'https://github.com/evil/other/pull/1' }, 'other repo');
+for (const b of ['main', 'dev', 'master']) refuses(/trunk/, { headRefName: b }, `trunk branch ${b}`);
+refuses(/trunk/, { baseRefName: 'work/squashed' }, 'head equals base');
+refuses(/not the merged head/, { headRefOid: 'a'.repeat(40) }, 'local tip != merged head');
+pr();
+let r = cleanup({ pr: 1, repo: 'evil/other', cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /--repo .* does not match origin/, 'untrusted -R is compared to origin');
+// pre-existing backup tag at a different commit: refuse
+git(primary, 'tag', 'backup/work/squashed-final', 'HEAD');
+refuses(/already exists at a different commit/, {}, 'stale backup tag');
+git(primary, 'tag', '-d', 'backup/work/squashed-final');
 
-// 3. cleanup refuses real uncommitted work, tolerates tool scratch
-process.env.FAKE_PR_STATE = 'MERGED';
+// 3. refuses real uncommitted work, tolerates tool scratch
 write(sq, 'wip.txt', 'precious\n');
+pr();
 r = cleanup({ pr: 1, cwd: primary });
 assert.equal(r.ok, false); assert.match(r.error, /wip\.txt/, 'prints the offending file');
 assert.ok(fs.existsSync(sq), 'dirty worktree kept');
 fs.unlinkSync(path.join(sq, 'wip.txt'));
 fs.mkdirSync(path.join(sq, '.playwright-mcp'));
 write(path.join(sq, '.playwright-mcp'), 'shot.png', 'x');
+// tracked project config under .claude/ is real work, not scratch
+fs.mkdirSync(path.join(sq, '.claude'));
+write(path.join(sq, '.claude'), 'settings.json', '{}');
+r = cleanup({ pr: 1, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /\.claude\/settings\.json/, '.claude/settings.json is not scratch');
+fs.unlinkSync(path.join(sq, '.claude', 'settings.json')); fs.rmdirSync(path.join(sq, '.claude'));
 
 // 3b. refuses to remove the checkout it is run from
 r = cleanup({ pr: 1, cwd: sq });
@@ -84,16 +108,14 @@ assert.equal(r.ok, false); assert.match(r.error, /primary checkout/);
 // 4. dry run changes nothing; real run tags, removes worktree + branch + remote
 git(primary, 'push', '-q', 'origin', 'work/squashed');
 r = cleanup({ pr: 1, cwd: primary, dryRun: true });
-assert.equal(r.ok, true); assert.ok(fs.existsSync(sq));
+assert.equal(r.ok, true, r.error); assert.ok(fs.existsSync(sq));
 r = cleanup({ pr: 1, cwd: primary });
 assert.equal(r.ok, true, r.error);
 assert.ok(!fs.existsSync(sq), 'worktree removed');
 assert.equal(git(primary, 'branch', '--list', 'work/squashed'), '', 'local branch deleted');
-assert.ok(git(primary, 'rev-parse', '--verify', 'refs/tags/backup/work/squashed-final'), 'backup tag kept at branch head');
+assert.equal(git(primary, 'rev-parse', 'refs/tags/backup/work/squashed-final'), sqSha, 'backup tag at branch head');
 assert.equal(git(primary, 'ls-remote', '--heads', 'origin', 'work/squashed'), '', 'remote branch deleted');
-// idempotent: second run is a clean no-op
-assert.equal(cleanup({ pr: 1, cwd: primary }).ok, true);
-// report no longer lists it
+assert.equal(cleanup({ pr: 1, cwd: primary }).ok, true, 'idempotent');
 assert.deepEqual(scan(primary).prunable, []);
 
 // 5. hook command parsing + scratch list
@@ -101,7 +123,8 @@ assert.deepEqual(prFromCommand('gh pr merge 42 --squash'), { repo: undefined, pr
 assert.deepEqual(prFromCommand('cd x && gh -R o/r pr merge --squash 7 --match-head-commit abc'), { repo: 'o/r', pr: '7' });
 assert.equal(prFromCommand('gh pr merge --squash'), null, 'bare merge (current branch) is not parsed');
 assert.equal(prFromCommand('gh pr view 42'), null);
-for (const p of ['.playwright-mcp/a.png', '.git-scratch-x', '.remember/m', '.claude/s.json']) assert.ok(isToolScratch(p), p);
-for (const p of ['src/.claude/x', 'playwright-mcp/a', 'a.txt', '.git-scratchy']) assert.ok(!isToolScratch(p), p);
+for (const c of ['echo gh pr merge 42', '# gh pr merge 42', 'cat <<EOF\ngh pr merge 42\nEOF', 'gh pr merge 42; rm -rf x', 'echo $(gh pr merge 42)']) assert.equal(prFromCommand(c), null, c);
+for (const p of ['.playwright-mcp/a.png', '.git-scratch-x', '.remember/m', '.claude/worktrees/s.json']) assert.ok(isToolScratch(p), p);
+for (const p of ['.claude/settings.json', 'src/.claude/x', 'playwright-mcp/a', 'a.txt', '.git-scratchy']) assert.ok(!isToolScratch(p), p);
 
 console.log('landing tests passed');
