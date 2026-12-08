@@ -30,6 +30,9 @@ jobs:
           done < <(find . -name '*.js' -not -path './node_modules/*' -not -path './.git/*')
           exit $fail
 
+      - name: Run worktree-cap tests (node, not test-*.sh)
+        run: node worktree-cap/test.js
+
       - name: Discover and run every test-*.sh under per-hook directories
         run: |
           set -euo pipefail

@@ -27,7 +27,12 @@ repositories use `/reconcile` to the unique verified `dev`/`develop`. Clear CI,
 review, audit, or conflict blockers before retrying. The guard never merges,
 pushes a trunk, creates `dev`/`develop`, or removes a checkout. It denies when
 the repository, count, branching policy, or current remote readback cannot be
-determined. Claude's native
+determined. Two checkouts are not counted and not
+inspected: the merge queue's `<repo>/.claude/worktrees/merge-queue` and
+`queue-runner`, but only when the realpath is exactly that path (a symlink does
+not qualify), HEAD is detached, and HEAD is landed on the trunk. No marker file
+can grant this. Any internal error on a PreToolUse path emits a deny decision
+and exits 2 (fail closed). Claude's native
 `WorktreeCreate` handler creates the worktree itself under
 `~/.claude/worktrees/<repository>/<name>` because that handler replaces
 Claude's default Git worktree creation.

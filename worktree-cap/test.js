@@ -263,6 +263,16 @@ try {
   assert.equal(unrelatedShell.status, 0);
   assert.equal(denial(unrelatedShell), false, 'unrelated shell command is not intercepted by worktree guard');
 
+  authorize('internal-error-session');
+  const brokenState = path.join(temp, 'state-is-a-file');
+  fs.writeFileSync(brokenState, 'x');
+  for (const [ev, run] of [['codex', () => preflight('internal-error-session', turn, {}, { XDG_STATE_HOME: brokenState })],
+    ['claude-pretool', () => call('claude-pretool', { session_id: 'internal-error-session', tool_use_id: 'tool-ie', cwd: temp, tool_name: 'Bash', tool_input: { command: 'git worktree add ../new-wt' } }, { XDG_STATE_HOME: brokenState })]]) {
+    const failed = run();
+    assert.equal(failed.status, 2, `${ev}: internal error exits 2 (${failed.stderr})`);
+    assert.equal(denial(failed), true, `${ev}: internal error emits a deny decision, never an implicit allow`);
+  }
+
   authorize('ambiguous-trunk-session');
   assert.equal(denial(preflight('ambiguous-trunk-session', turn, {}, { WORKTREE_TEST_MODE: 'ambiguous-policy' })), true,
     'ambiguous integration-trunk policy fails closed');
@@ -347,6 +357,77 @@ try {
     'clean squash-merged feature is accepted but merge-only unlanded checkout still blocks');
   assert.equal((actualAdmission || '').includes(`${feature} (`), false,
     'squash-merged checkout is absent from unresolved worktree blockers');
+  // Merge-queue exemption (ude#2743): exempt only by exact realpath + detached HEAD + landed. No marker files.
+  const qroot = path.join(actual, 'queue');
+  const qbare = path.join(qroot, 'origin.git');
+  const qprimary = path.join(qroot, 'primary');
+  fs.mkdirSync(qroot, { recursive: true });
+  realGit(['init', '--bare', '--initial-branch=main', qbare], qroot);
+  realGit(['init', '--initial-branch=main', qprimary], qroot);
+  realGit(['config', 'user.name', 'Worktree Test'], qprimary);
+  realGit(['config', 'user.email', 'worktree-test@example.invalid'], qprimary);
+  fs.writeFileSync(path.join(qprimary, '.reconcile-gate.json'), '{"model":"single-trunk"}\n');
+  fs.writeFileSync(path.join(qprimary, 'seed.txt'), 'seed\n');
+  realGit(['add', '.'], qprimary);
+  realGit(['commit', '-m', 'seed'], qprimary);
+  realGit(['remote', 'add', 'origin', qbare], qprimary);
+  realGit(['push', '-u', 'origin', 'main'], qprimary);
+  realGit(['fetch', 'origin'], qprimary);
+  const qcommon = fs.realpathSync(path.join(qprimary, '.git'));
+  const wtDir = path.join(qprimary, '.claude', 'worktrees');
+  fs.mkdirSync(wtDir, { recursive: true });
+  for (const n of ['a', 'b', 'c']) realGit(['worktree', 'add', '-b', `qf-${n}`, path.join(wtDir, n), 'origin/main'], qprimary);
+  const addDetached = n => realGit(['worktree', 'add', '--detach', path.join(wtDir, n), 'origin/main'], qprimary);
+  const dropWt = n => realGit(['worktree', 'remove', '--force', path.join(wtDir, n)], qprimary);
+  assert.equal(worktreeAdmission(qcommon), null, 'four clean landed checkouts are admitted');
+  addDetached('merge-queue');
+  addDetached('queue-runner');
+  assert.equal(worktreeAdmission(qcommon), null, 'landed detached checkouts at the exact queue paths are not counted (6 entries, 4 counted)');
+  const capDenied = /Worktree cap reached \(5\/5\)/;
+
+  dropWt('queue-runner');
+  addDetached('forged');
+  fs.writeFileSync(path.join(wtDir, 'forged', '.queue-runner'), 'exempt\n');
+  fs.writeFileSync(path.join(wtDir, 'forged', '.landing-ready'), 'x\n');
+  assert.match(worktreeAdmission(qcommon) || '', capDenied, 'a forged marker in a non-queue path does not exempt it');
+  dropWt('forged');
+
+  const elsewhere = path.join(qroot, 'elsewhere');
+  realGit(['worktree', 'add', '--detach', elsewhere, 'origin/main'], qprimary);
+  fs.symlinkSync(elsewhere, path.join(wtDir, 'queue-runner'));
+  // Register the checkout under the symlinked path: rewrite its gitdir pointer, as a hostile owner could.
+  const linkAdmin = path.join(qcommon, 'worktrees', 'elsewhere', 'gitdir');
+  const linkPath = path.join(fs.realpathSync(wtDir), 'queue-runner');
+  fs.writeFileSync(linkAdmin, `${path.join(linkPath, '.git')}\n`);
+  assert.match(realGit(['worktree', 'list', '--porcelain'], qprimary), new RegExp(`^worktree ${linkPath}$`, 'm'), 'fixture: git lists the checkout under the symlinked queue path');
+  assert.match(worktreeAdmission(qcommon) || '', capDenied, 'a symlink at the queue path does not exempt (realpath differs)');
+  fs.unlinkSync(path.join(wtDir, 'queue-runner'));
+  fs.writeFileSync(linkAdmin, `${path.join(elsewhere, '.git')}\n`);
+  realGit(['worktree', 'remove', '--force', elsewhere], qprimary);
+
+  realGit(['worktree', 'add', '-b', 'qr-branch', path.join(wtDir, 'queue-runner'), 'origin/main'], qprimary);
+  assert.match(worktreeAdmission(qcommon) || '', capDenied, 'a branch checked out at the queue path (not detached) is counted');
+  dropWt('queue-runner');
+
+  realGit(['worktree', 'add', '--detach', path.join(wtDir, 'queue-runner'), 'origin/main'], qprimary);
+  fs.writeFileSync(path.join(wtDir, 'queue-runner', 'wip.txt'), 'unlanded\n');
+  realGit(['add', 'wip.txt'], path.join(wtDir, 'queue-runner'));
+  realGit(['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-m', 'unlanded'], path.join(wtDir, 'queue-runner'));
+  assert.match(worktreeAdmission(qcommon) || '', capDenied, 'an unlanded commit at the queue path is counted');
+  dropWt('queue-runner');
+  dropWt('merge-queue');
+
+  // git-cherry landed signal: the same patch on trunk under a different SHA counts as landed.
+  fs.writeFileSync(path.join(wtDir, 'a', 'cherry.txt'), 'picked\n');
+  realGit(['add', 'cherry.txt'], path.join(wtDir, 'a'));
+  realGit(['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-m', 'to cherry'], path.join(wtDir, 'a'));
+  assert.match(worktreeAdmission(qcommon) || '', /not verified on refs\/remotes\/origin\/main/, 'unlanded commit blocks');
+  const aSha = realGit(['rev-parse', 'HEAD'], path.join(wtDir, 'a'));
+  realGit(['cherry-pick', aSha], qprimary);
+  realGit(['push', 'origin', 'main'], qprimary);
+  realGit(['fetch', 'origin'], qprimary);
+  assert.equal(worktreeAdmission(qcommon), null, 'a commit whose patch already landed on trunk (git cherry all "-") is landed');
+
   assert.equal(denial(preflight('no-owner-session')), true, 'private worktree request without owner-intent token is denied');
 
   const agentSession = 'agent-isolation-session';
