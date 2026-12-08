@@ -82,12 +82,13 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   const remoteTip = ls.out ? ls.out.split(/\s+/)[0] : null;
   if (remoteTip && remoteTip !== oid) return fail(`origin/${branch} (${remoteTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
   const wt = all.find(w => w.branch === branch);
-  if (wt && fs.realpathSync(wt.path) === fs.realpathSync(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
+  const real = f => { try { return fs.realpathSync(f); } catch { return null; } }; // missing dir = stale registration, not a crash
+  if (wt && real(wt.path) && real(wt.path) === real(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
     return fail(`run from the primary checkout (${primary}), not from the worktree being removed (${wt.path})`);
   }
   if (wt) {
-    let dirty;
-    try { dirty = realWork(wt.path); } catch (e) { return fail(e.message); }
+    let dirty = [];
+    try { dirty = real(wt.path) ? realWork(wt.path) : []; } catch (e) { return fail(e.message); }
     if (dirty.length) return fail(`worktree ${wt.path} has uncommitted/untracked work; not removing:\n${dirty.join('\n')}`);
   }
   const tag = `backup/${branch}-final`;

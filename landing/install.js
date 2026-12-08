@@ -49,13 +49,14 @@ function ensureDir(dir) {
     }
 }
 
-function symlink(src, dest) {
+function symlink(src, dest) { // returns true when dest is our symlink
     let st = null;
     try { st = fs.lstatSync(dest); } catch {}
-    if (st && !st.isSymbolicLink()) { warn(`${path.basename(dest)} exists and is not a symlink -- not replacing it`); return; }
+    if (st && !st.isSymbolicLink()) { warn(`${path.basename(dest)} exists and is not a symlink -- not replacing it`); return false; }
     if (st) fs.unlinkSync(dest);
     fs.symlinkSync(src, dest);
     ok(`${path.basename(dest)}  →  ${src}`);
+    return true;
 }
 
 function removeSymlink(dest) {
@@ -134,11 +135,11 @@ function install() {
     for (const [name, target] of Object.entries(TARGETS)) {
         console.log(`\n  ${name}:`);
         ensureDir(target.hooksDir);
-        for (const file of HOOK_FILES) {
-            symlink(path.join(PACKAGE_DIR, file), path.join(target.hooksDir, file));
-        }
-        for (const { event, entry } of target.entries) {
-            addHookEntry(target.settingsFile, event, entry);
+        const linked = HOOK_FILES.map((file) => symlink(path.join(PACKAGE_DIR, file), path.join(target.hooksDir, file)));
+        if (linked.every(Boolean)) {
+            for (const { event, entry } of target.entries) addHookEntry(target.settingsFile, event, entry);
+        } else {
+            warn('a hook file conflicts; settings.json NOT modified. Move the conflicting file aside and re-run.');
         }
     }
     console.log('');
