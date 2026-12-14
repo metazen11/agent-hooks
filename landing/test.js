@@ -199,36 +199,16 @@ process.env.PATH = savedPath;
 assert.equal(r.ok, false); assert.match(r.error, /branch delete failed/);
 assert.equal(git(primary, 'rev-parse', 'work/nest2'), nest2Sha, 'moved tip is NOT deleted');
 
-// 4f. stale registrations (worktree dir deleted by hand) are pruned before reporting/cleanup, and reported
+// 4f. report is READ-ONLY (SessionStart): a stale registration (dir deleted by hand) is listed as stale, never "unlanded +?", never pruned
 const regs = () => git(primary, 'worktree', 'list', '--porcelain');
 const stale = addWt('stale'); fs.rmSync(stale, { recursive: true });
 const sc = scan(primary);
-assert.deepEqual(sc.pruned, [stale], 'scan reports the stale registration it pruned');
+assert.deepEqual(sc.stale, [stale], 'scan reports the stale registration');
 assert.ok(!sc.unlanded.some(w => w.path === stale), 'stale registration is not "unlanded +?"');
-assert.match(format(sc), /pruned .*work\/stale|pruned .*stale/);
-assert.ok(!regs().includes(stale), 'registration actually gone (read back)');
-assert.deepEqual(scan(primary).pruned, [], 'nothing left to prune');
-
-// a stale DETACHED worktree's registration is the only ref to its commits: never auto-pruned, still reported
-const det = path.join(wtDir, 'det');
-git(primary, 'worktree', 'add', '-q', '--detach', det, 'origin/main');
-git(det, 'commit', '--allow-empty', '-qm', 'only here');
-const detSha = git(det, 'rev-parse', 'HEAD');
-fs.rmSync(det, { recursive: true });
-const sd = scan(primary);
-assert.deepEqual(sd.pruned, [], 'detached stale registration is not pruned');
-assert.deepEqual(sd.stale, [det], 'but it is reported');
-assert.match(format(sd), /stale .*det.*NOT pruned/);
-assert.ok(regs().includes(det), 'registration kept');
-const stale4 = addWt('stale4'); fs.rmSync(stale4, { recursive: true });
-const sd2 = scan(primary);
-assert.deepEqual([...sd2.stale].sort(), [det, stale4].sort(), 'every unpruned stale path is reported while pruning is blocked');
-assert.ok(!sd2.unlanded.some(w => w.path === stale4), 'blocked ordinary stale entry is not "unlanded +?"');
-assert.deepEqual(sd2.pruned, []);
-git(primary, 'branch', 'rescued-det', detSha); // recover, then the stale entry may go
-assert.equal(scan(primary).stale.length, 2, 'still held until pruned by hand');
+assert.match(format(sc), /stale .*stale.*post-merge-cleanup/);
+assert.ok(regs().includes(stale), 'scan did not prune (advisory hook stays read-only)');
 git(primary, 'worktree', 'prune');
-
+assert.deepEqual(scan(primary).stale, [], 'nothing stale after an explicit prune');
 
 const stale2 = addWt('stale2'); fs.rmSync(stale2, { recursive: true });
 git(primary, 'branch', 'work/pr-x', 'origin/main');

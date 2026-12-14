@@ -436,6 +436,7 @@ deny@@env curl -q https://api.github.com/repos/o/r/pulls/5 curl -X PATCH https:/
 deny@@xargs -n1 curl -q -X GET https://api.github.com/repos/o/r/pulls/5
 deny@@FOO=/repos/o/r/pulls/1 curl -q https://api.github.com/$FOO
 deny@@timeout 5 curl -q https://api.github.com/repos/o/r/pulls/5
+deny@@curl -s -q -X GET https://api.github.com/repos/o/r/pulls/5
 TABLE
 
 for MODE in main load; do

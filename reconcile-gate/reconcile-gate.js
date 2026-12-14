@@ -829,7 +829,7 @@ function pullsApiWriteDenial(tokens) {
         const t = args[k];
         const eq = t.indexOf('=');
         const head = t.startsWith('--') && eq > 0 ? t.slice(0, eq) : t;
-        if (spec.quiet.includes(t)) quiet = true;
+        if (spec.quiet.includes(t)) { if (prog === 'curl' && k !== 0) ok = false; else quiet = true; } // curl honours -q only as its FIRST argument
         else if (spec.flags.includes(t) || spec.bundle.test(t)) continue;
         else if (spec.vals.includes(t)) value();
         else if (head !== t && spec.vals.includes(head) && !t.slice(eq + 1).startsWith('@')) continue;
