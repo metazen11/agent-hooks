@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { contentLanded } = require('../lib/squash-landed.js');
+const { pruneStale } = require('../lib/prune-stale.js');
 
 const PRUNABLE_DAYS = 7;
 const WORKTREE_DIRS = ['/.worktrees/', '/.claude/worktrees/'];
@@ -33,14 +34,16 @@ function trunkRef(root) {
   return TRUNKS.map(t => `origin/${t}`).find(r => git(root, ['rev-parse', '--verify', '-q', `${r}^{commit}`]) !== null) || null;
 }
 
-/** @returns {{root, trunk, unlanded: object[], prunable: object[]}} */
+/** @returns {{root, trunk, unlanded: object[], prunable: object[], stale: string[]}} stale = registrations whose directory is gone (listed, never pruned by this hook) */
 function scan(root, now = Math.floor(Date.now() / 1000)) {
   const trunk = trunkRef(root);
-  const out = { root, trunk, unlanded: [], prunable: [] };
+  const { pruned, kept } = pruneStale(root, { dryRun: true }); // read-only: SessionStart never mutates
+  const stale = [...pruned, ...kept];
+  const out = { root, trunk, unlanded: [], prunable: [], stale };
   const list = git(root, ['worktree', 'list', '--porcelain']) || '';
   for (const block of list.split('\n\n')) {
     const p = (block.match(/^worktree (.+)$/m) || [])[1];
-    if (!p || p === root || !WORKTREE_DIRS.some(d => (p + '/').includes(d))) continue;
+    if (!p || p === root || stale.includes(p) || !WORKTREE_DIRS.some(d => (p + '/').includes(d))) continue;
     const branch = (block.match(/^branch refs\/heads\/(.+)$/m) || [])[1] || '(detached)';
     const age = now - Number(git(p, ['log', '-1', '--format=%ct']) || NaN);
     const ahead = trunk ? git(p, ['rev-list', '--count', `${trunk}..HEAD`]) : null;
@@ -57,9 +60,10 @@ function scan(root, now = Math.floor(Date.now() / 1000)) {
 const safe = s => String(s).replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
 
 function format(s) {
-  if (!s.unlanded.length && !s.prunable.length) return '';
+  if (!s.unlanded.length && !s.prunable.length && !s.stale.length) return '';
   const lines = [`${safe(s.root)}  (trunk: ${safe(s.trunk || 'NONE FOUND')})`];
   for (const w of s.unlanded) lines.push(`  unlanded ${safe(w.path)}  branch=${safe(w.branch)}  ${Number.isNaN(w.ahead) ? '+?' : `+${w.ahead}`} commits`);
+  for (const p of s.stale) lines.push(`  stale worktree registration ${safe(p)} (directory gone; not pruned here: run landing/post-merge-cleanup.js <pr>, or rescue any detached commits then git worktree prune)`);
   for (const w of s.prunable) lines.push(`  prunable ${safe(w.path)}  branch=${safe(w.branch)}${w.squashed ? '  (squash-landed)' : ''}`);
   if (s.prunable.length) lines.push('  prunable: run landing/post-merge-cleanup.js <pr> from the primary checkout, or git worktree remove <path>');
   return lines.join('\n');

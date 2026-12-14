@@ -34,6 +34,24 @@ def token():
 
 
 def call(method, path, body=None):
+    return _request(method, path, body)["data"]
+
+
+def call_all(path):
+    """GET a list endpoint, following next_page.offset until exhausted (Asana caps a page at 100)."""
+    out, sep, offset, seen = [], "&" if "?" in path else "?", None, set()
+    while True:
+        r = _request("GET", path if offset is None else f"{path}{sep}offset={urllib.parse.quote_plus(offset)}")
+        out += r["data"]
+        offset = (r.get("next_page") or {}).get("offset")
+        if not offset:
+            return out
+        if offset in seen:
+            raise AsanaError(f"pagination loop on {path}: offset {offset!r} repeated")
+        seen.add(offset)
+
+
+def _request(method, path, body=None):
     req = urllib.request.Request(
         API + path, method=method,
         data=json.dumps({"data": body}).encode() if body is not None else None,
@@ -41,7 +59,7 @@ def call(method, path, body=None):
                  "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read())["data"]
+            return json.loads(r.read())
     except urllib.error.HTTPError as e:
         try:
             msg = "; ".join(x.get("message", "") for x in json.loads(e.read()).get("errors", []))
@@ -77,7 +95,7 @@ def run(a):
         return call("POST", "/tasks", body)
     if a.cmd == "search":
         q = urllib.parse.urlencode({"text": a.text, "opt_fields": "name,completed,permalink_url"})
-        return call("GET", f"/workspaces/{a.workspace}/tasks/search?{q}")
+        return call_all(f"/workspaces/{a.workspace}/tasks/search?{q}")
     if a.cmd == "complete":
         return call("PUT", f"/tasks/{a.gid}", {"completed": True})
 

@@ -793,6 +793,57 @@ function prAllowlistDenial(cmd) {
     return words.length ? aliasDenial(words) : null;
 }
 
+const decoded = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
+// Guardrail against ACCIDENTAL agent bypass, not a security boundary (branch protection + agent-gate are the boundary):
+// curl/wget/`gh api` aimed at the PR REST endpoints or GraphQL can create, retarget or merge a PR without being a
+// `gh pr` command. ALLOWLIST, fail closed: if ANY argument (percent-decoded, dot-segments normalized) names a /pulls or
+// graphql endpoint, the command is allowed only when it is the client word itself (no env prefix or wrapper, so no
+// CURL_HOME/WGETRC/GH_*), every token is on a small read-only list, there is exactly one URL, and config files are
+// disabled (curl -q, wget --no-config). Anything unknown is denied; a script or a URL in a shell variable is invisible here.
+const PULLS_API = /(^|\/)repos\/[^/\s]+\/[^/\s]+\/pulls(\/|\?|#|$)/i;
+const GRAPHQL_API = /(^|\/)graphql(\/|\?|#|$)/i;
+const CLIENTS = new Set(['curl', 'wget', 'gh']);
+const READ_METHOD = /^(GET|HEAD)$/i;
+// per client: {flags: no-value options, vals: options taking one value, bundle: chars allowed in a -xyz bundle, need: required flag}
+const READ_ONLY = {
+    curl: { flags: ['--silent', '--show-error', '--fail', '--location', '--include', '--verbose'], vals: ['-H', '--header', '-o', '--output'],
+        bundle: /^-[sSfLiv]+$/, quiet: ['-q', '--disable'] },
+    wget: { flags: ['-q', '--quiet', '-nv', '-S', '--server-response'], vals: ['-O', '--output-document', '--header'], bundle: /^$/, quiet: ['--no-config'] },
+    gh: { flags: ['--paginate', '-i', '--include', '--silent', '--slurp'], vals: ['--jq', '-q', '-H', '--header', '--cache', '-t', '--template'], bundle: /^$/, quiet: [] },
+};
+
+function pullsApiWriteDenial(tokens) {
+    const ci = tokens.findIndex((t) => CLIENTS.has(path.basename(t)));
+    if (ci < 0) return null;
+    const prog = path.basename(tokens[ci]);
+    const args = tokens.slice(ci + 1);
+    if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
+    const names = (t) => { const d = decoded(t).replace(/^[a-z]+:\/\/[^/]+\//i, ''); return [d, path.posix.normalize(d)]; };
+    const targeted = tokens.some((t) => /api\.github\.com/i.test(decoded(t)) || names(t).some((p) => PULLS_API.test(p) || GRAPHQL_API.test(p) || (prog === 'gh' && p.toLowerCase() === 'graphql')));
+    if (!targeted) return null;
+
+    const spec = READ_ONLY[prog];
+    let ok = ci === 0 && tokens.filter((t) => CLIENTS.has(path.basename(t))).length === 1, urls = 0, quiet = spec.quiet.length === 0, k = 0;
+    const value = () => { const v = args[++k]; if (v === undefined || v.startsWith('@')) ok = false; };
+    for (; ok && k < args.length; k++) {
+        const t = args[k];
+        const eq = t.indexOf('=');
+        const head = t.startsWith('--') && eq > 0 ? t.slice(0, eq) : t;
+        if (spec.quiet.includes(t)) { if (prog === 'curl' && k !== 0) ok = false; else quiet = true; } // curl honours -q only as its FIRST argument
+        else if (spec.flags.includes(t) || spec.bundle.test(t)) continue;
+        else if (spec.vals.includes(t)) value();
+        else if (head !== t && spec.vals.includes(head) && !t.slice(eq + 1).startsWith('@')) continue;
+        else if ((t === '-X' || t === '--request' || t === '--method') && prog !== 'wget') { value(); ok = ok && READ_METHOD.test(args[k]); }
+        else if (/^(-X|--request=|--method=)/.test(t) && prog !== 'wget') ok = READ_METHOD.test(t.replace(/^(-X|--request=|--method=)/, ''));
+        else if (!t.startsWith('-')) { urls++; if (/[{}[\]]/.test(t)) ok = false; } // curl URL globs can hide the path
+        else ok = false;
+    }
+    if (ok && quiet && urls === (prog === 'gh' ? 2 : 1)) return null; // gh: 'api' + one endpoint
+    return `reconcile-gate: ${prog} request naming a PR (/pulls) or GraphQL API endpoint is not on the read-only allowlist ` +
+        '(env prefix, wrapper, unknown option, body, @file, --next, config file, several URLs, or a non-GET method). ' +
+        'Use gh pr <sub> directly (text via --body-file); reads: gh api <endpoint> [-X GET] [--jq ...], or curl -q / wget --no-config with one URL. --force-anyway does not apply.';
+}
+
 function main() {
     if (process.env.RECONCILE_GATE_TEST_THROW === 'main') throw new Error('forced test exception');
     const input = readHookInput();
@@ -834,6 +885,10 @@ function main() {
     }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.
+    for (const tk of segTokens) {
+        const why = pullsApiWriteDenial(tk);
+        if (why) return deny(why);
+    }
     for (const seg of segs) {
         const [a0, a1] = seg.args;
         if (seg.prog === 'gh' && a0 === 'pr' && a1 === 'merge' &&

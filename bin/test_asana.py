@@ -18,6 +18,13 @@ def resp(data):
     return m
 
 
+def page(data, offset=None):
+    m = mock.MagicMock()
+    m.read.return_value = json.dumps({"data": data, "next_page": {"offset": offset} if offset else None}).encode()
+    m.__enter__.return_value = m
+    return m
+
+
 def kc(out=SECRET, rc=0):
     return mock.Mock(returncode=rc, stdout=out + "\n" if out else "", stderr="")
 
@@ -77,6 +84,22 @@ class CommandTests(unittest.TestCase):
         _, _, _, _, uo = run(["create", "--project", "7", "--name", "N", "--assignee", "me"])
         self.assertEqual(json.loads(uo.call_args[0][0].data)["data"],
                          {"projects": ["7"], "name": "N", "assignee": "me"})
+
+    def test_search_follows_next_page_offset(self):
+        uo = mock.Mock(side_effect=[page([{"gid": "1"}], "tok A/b"), page([{"gid": "2"}], "tok2"), page([{"gid": "3"}])])
+        rc, out, _, _, uo = run(["search", "--workspace", "w", "--text", "q"], urlopen=uo)
+        self.assertEqual(rc, 0)
+        self.assertEqual([t["gid"] for t in json.loads(out)], ["1", "2", "3"])
+        urls = [c[0][0].full_url for c in uo.call_args_list]
+        self.assertNotIn("offset=", urls[0])
+        self.assertIn("offset=tok+A%2Fb", urls[1])
+        self.assertIn("offset=tok2", urls[2])
+
+    def test_pagination_loop_is_an_error(self):
+        uo = mock.Mock(side_effect=lambda *a, **k: page([{"gid": "1"}], "same"))
+        rc, _, err, _, _ = run(["search", "--workspace", "w", "--text", "q"], urlopen=uo)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("pagination", err)
 
     def test_http_error_nonzero_and_no_secret(self):
         body = json.dumps({"errors": [{"message": "Not a recognized ID"}]}).encode()
