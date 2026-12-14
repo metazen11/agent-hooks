@@ -428,6 +428,12 @@ allow@@curl -G -d state=open https://api.github.com/repos/o/r/pulls
 allow@@curl -sX GET https://api.github.com/repos/o/r/pulls/5
 allow@@curl -H "Accept: x" -X GET https://api.github.com/repos/o/r/pulls/5
 allow@@curl -X GET https://api.github.com/graphql
+deny@@env -u FOO curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@nice -n 5 curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl --url https://api.github.com/repos/o/r/pulls/5 -X PATCH -d @b
+allow@@gh api -X POST repos/o/r/issues/5/comments -f body=https://api.github.com/repos/o/r/pulls/5
+allow@@curl -X POST https://example.com/hook -d https://api.github.com/repos/o/r/pulls/5
+allow@@curl -X POST -H "X-Ref: https://api.github.com/repos/o/r/pulls/5" https://example.com/hook -d x
 TABLE
 
 for MODE in main load; do

@@ -804,38 +804,37 @@ const GRAPHQL_API = /(^|\/)graphql(\/|\?|#|$)/i;
 const SHORT_VAL = { curl: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', wget: 'oaOietTwQPBDRAXIUl', gh: 'XfFHqtp' };
 const BODY_SHORT = { curl: 'dFT', wget: '', gh: 'fF' };
 const decoded = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
-const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'sudo', 'builtin']);
+const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'sudo', 'builtin', 'nice', 'timeout', 'xargs', 'stdbuf', 'caffeinate']);
 
 function pullsApiWriteDenial(tokens) {
     let i = 0;
-    for (;;) {
-        while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
-        if (i < tokens.length && WRAPPERS.has(path.basename(tokens[i]))) { i++; while (i < tokens.length && tokens[i].startsWith('-')) i++; continue; }
-        break;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+    // Behind a wrapper (env -u X, nice -n 5, ...) its option values are unknowable: fail closed by taking the first client word after it.
+    if (i < tokens.length && WRAPPERS.has(path.basename(tokens[i]))) {
+        const j = tokens.findIndex((t, k) => k > i && ['curl', 'wget', 'gh'].includes(path.basename(t)));
+        if (j < 0) return null;
+        i = j;
     }
     const prog = path.basename(tokens[i] || '');
     if (!['curl', 'wget', 'gh'].includes(prog)) return null;
     const args = tokens.slice(i + 1);
     if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
-    const dec = args.map(decoded);
-    const strip = (t) => t.replace(/^[a-z]+:\/\/[^/]+\//i, '');
-    const pulls = dec.some((t) => PULLS_API.test(strip(t)));
-    const graphql = dec.some((t) => GRAPHQL_API.test(strip(t)) || (prog === 'gh' && t.toLowerCase() === 'graphql'));
-    if (!pulls && !graphql) return null;
-    // parse flags, consuming option values so they are never read as flags
+    // parse flags, consuming option values so they are never read as flags; operands = the request destinations
+    const operands = [];
     let method = null, body = false, file = false, at = false, get = false, indirect = false, next = false;
     const m = (name, full) => full.startsWith(name) || name.startsWith(full); // long options may be abbreviated: over-match
     const bodyVal = (v) => { body = true; if (/^@|=@/.test(v || '')) at = true; };
     for (let k = 0; k < args.length; k++) {
         const t = args[k];
-        if (t === '--') break;
+        if (t === '--') { operands.push(...args.slice(k + 1)); break; }
         if (t.startsWith('--')) {
             const eq = t.indexOf('=');
             const name = (eq < 0 ? t.slice(2) : t.slice(2, eq)).toLowerCase();
             const inline = eq < 0 ? null : t.slice(eq + 1);
             const val = () => (inline !== null ? inline : args[++k] || '');
             if (!name) continue;
-            if ((prog !== 'wget' && m(name, 'request')) || (prog !== 'curl' && m(name, 'method'))) method = val().toUpperCase();
+            if (name === 'url') operands.push(val());
+            else if ((prog !== 'wget' && m(name, 'request')) || (prog !== 'curl' && m(name, 'method'))) method = val().toUpperCase();
             else if (name === 'get') get = true;
             else if (m(name, 'config') || (prog === 'wget' && m(name, 'execute'))) indirect = true;
             else if (m(name, 'next')) next = true;
@@ -843,7 +842,8 @@ function pullsApiWriteDenial(tokens) {
             else if (m(name, 'data') || m(name, 'form') || m(name, 'json') || m(name, 'field') || m(name, 'raw-field') || m(name, 'post-data') || m(name, 'body-data')) bodyVal(val());
             continue;
         }
-        if (t.startsWith('-') && t.length > 1) {
+        if (!t.startsWith('-') || t.length === 1) { operands.push(t); continue; }
+        {
             for (let c = 1; c < t.length; c++) {
                 const ch = t[c];
                 if (ch === 'G' && prog === 'curl') { get = true; continue; }
@@ -859,6 +859,10 @@ function pullsApiWriteDenial(tokens) {
             }
         }
     }
+    const strip = (t) => t.replace(/^[a-z]+:\/\/[^/]+\//i, '');
+    const dest = operands.map(decoded);
+    const graphql = dest.some((t) => GRAPHQL_API.test(strip(t)) || (prog === 'gh' && t.toLowerCase() === 'graphql'));
+    if (!graphql && !dest.some((t) => PULLS_API.test(strip(t)))) return null;
     let read;
     if (method !== null) read = method === 'GET' || method === 'HEAD';
     else read = !graphql && (get || !body);

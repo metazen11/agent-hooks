@@ -63,7 +63,7 @@ function format(s) {
   const lines = [`${safe(s.root)}  (trunk: ${safe(s.trunk || 'NONE FOUND')})`];
   for (const w of s.unlanded) lines.push(`  unlanded ${safe(w.path)}  branch=${safe(w.branch)}  ${Number.isNaN(w.ahead) ? '+?' : `+${w.ahead}`} commits`);
   for (const p of s.pruned) lines.push(`  pruned stale worktree registration ${safe(p)} (directory was gone)`);
-  for (const p of s.stale) lines.push(`  stale detached worktree registration ${safe(p)} NOT pruned (it may be the only ref to its commits: git -C <it> is gone; rescue with a branch, then git worktree prune)`);
+  for (const p of s.stale) lines.push(`  stale detached worktree registration ${safe(p)} NOT pruned (it may be the only ref to its commits: branch them, then git worktree prune)`);
   for (const w of s.prunable) lines.push(`  prunable ${safe(w.path)}  branch=${safe(w.branch)}${w.squashed ? '  (squash-landed)' : ''}`);
   if (s.prunable.length) lines.push('  prunable: run landing/post-merge-cleanup.js <pr> from the primary checkout, or git worktree remove <path>');
   return lines.join('\n');
