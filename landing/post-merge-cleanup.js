@@ -134,7 +134,7 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   try {
     const { pruned, kept } = pruneStale(primary, { dryRun });
     for (const p of pruned) steps.push(`prune stale worktree registration ${p}`);
-    for (const p of kept) steps.push(`kept stale detached worktree registration ${p} (may be the only ref to its commits)`);
+    for (const p of kept) steps.push(`kept stale worktree registration ${p} (locked, or detached and possibly the only ref to its commits)`);
     if (wt && pruned.includes(wt.path)) wt = undefined; // its registration is already gone: nothing to remove
   } catch (e) { return fail(e.message); }
   if (wt) {

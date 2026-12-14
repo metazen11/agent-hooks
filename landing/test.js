@@ -210,6 +210,13 @@ assert.ok(regs().includes(stale), 'scan did not prune (advisory hook stays read-
 git(primary, 'worktree', 'prune');
 assert.deepEqual(scan(primary).stale, [], 'nothing stale after an explicit prune');
 
+// 4f1. a LOCKED registration whose dir is gone: git never marks it prunable, but it is still stale (listed, never pruned)
+const lockedGone = addWt('locked-gone'); git(primary, 'worktree', 'lock', lockedGone); fs.rmSync(lockedGone, { recursive: true });
+const scl = scan(primary);
+assert.deepEqual(scl.stale, [lockedGone], 'locked missing registration is reported as stale');
+assert.ok(!scl.unlanded.some(w => w.path === lockedGone), 'locked missing registration is not "unlanded +?"');
+git(primary, 'worktree', 'unlock', lockedGone); git(primary, 'worktree', 'prune');
+
 const stale2 = addWt('stale2'); fs.rmSync(stale2, { recursive: true });
 git(primary, 'branch', 'work/pr-x', 'origin/main');
 pr({ headRefName: 'work/pr-x', headRefOid: git(primary, 'rev-parse', 'work/pr-x') });
