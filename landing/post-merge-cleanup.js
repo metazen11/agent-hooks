@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { isToolScratch } = require('../lib/tool-scratch.js');
+const { pruneStale } = require('../lib/prune-stale.js');
 
 function run(cmd, args, cwd) {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', timeout: 60000 });
@@ -88,9 +89,12 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   if (state !== 'MERGED') return fail(`PR ${pr} is ${state}, not MERGED; nothing removed`);
   // The branch name comes from the PR (untrusted): bind it to THIS repo, a same-repo head, and the exact merged commit.
   if (info.isCrossRepository) return fail('PR head is in a fork (cross-repository); refusing to touch local branches');
-  const all = worktrees(cwd);
-  if (!all.length) return fail('not inside a git repository');
-  const primary = all[0].path;
+  const first = worktrees(cwd);
+  if (!first.length) return fail('not inside a git repository');
+  const primary = first[0].path;
+  try { for (const p of pruneStale(primary, { dryRun })) steps.push(`prune stale worktree registration ${p}`); }
+  catch (e) { return fail(e.message); }
+  const all = dryRun ? first : worktrees(cwd);
   const originRepo = repoFromUrl(run('git', ['config', '--get', 'remote.origin.url'], primary).out);
   const prRepo = repoFromUrl(info.url);
   if (!originRepo || !prRepo || originRepo !== prRepo) return fail(`PR repository (${prRepo}) does not match origin (${originRepo}); refusing`);
@@ -105,7 +109,9 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   if (!ls.ok) return fail(`cannot verify origin/${branch} (ls-remote failed: ${ls.err}); retry`);
   const remoteTip = ls.out ? ls.out.split(/\s+/)[0] : null;
   if (remoteTip && remoteTip !== oid) return fail(`origin/${branch} (${remoteTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
-  const wt = all.find(w => w.branch === branch);
+  const holders = all.filter(w => w.branch === branch && !(dryRun && !fs.existsSync(w.path)));
+  if (holders.length > 1) return fail(`branch ${branch} is checked out in more than one worktree (${holders.map(w => w.path).join(', ')}); remove all but one by hand, then retry`);
+  const wt = holders[0];
   const real = f => { try { return fs.realpathSync(f); } catch { return null; } }; // missing dir = stale registration, not a crash
   if (wt && real(wt.path) && real(wt.path) === real(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
     return fail(`run from the primary checkout (${primary}), not from the worktree being removed (${wt.path})`);

@@ -286,7 +286,7 @@ deny@@gh -R o/r pr merge 1 --admin
 deny@@gh pr merge 1 --admin --force-anyway
 deny@@echo a; gh pr merge 1 --admin
 deny@@git push origin main
-allow@@gh api repos/o/r/pulls -f base=main -f head=feat/x -f title=t
+deny@@gh api repos/o/r/pulls -f base=main -f head=feat/x -f title=t
 allow@@gh pr  create FFF
 allow@@gh 'pr' 'create' FFF
 allow@@gh pr cr\eate FFF
@@ -383,6 +383,25 @@ allow@@gh pr view 1 -b x
 allow@@gh pr comment 1 -b "see gh pr create"
 deny@@git commit -m "$(gh pr create FFF)"
 deny@@git commit -m "see gh pr create docs"
+deny@@curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
+deny@@curl -XPATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
+deny@@curl --request=PUT https://api.github.com/repos/o/r/pulls/5/merge
+deny@@curl -s -X POST https://api.github.com/repos/o/r/pulls -d @b.json
+deny@@curl -d @b.json https://api.github.com/repos/o/r/pulls/5
+deny@@GH_TOKEN=x curl -H "Authorization: Bearer x" -X PATCH "https://api.github.com/repos/o/r/pulls/5" --data @b.json
+deny@@cd /tmp && curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
+deny@@wget --method=PATCH --body-file=b.json https://api.github.com/repos/o/r/pulls/5
+deny@@gh api -X PATCH repos/o/r/pulls/5 -f base=main
+deny@@gh api repos/o/r/pulls/5/merge --method PUT
+deny@@gh api repos/o/r/pulls/5 --input b.json
+deny@@gh api repos/{owner}/{repo}/pulls -F title=t
+deny@@gh api -X PATCH repos/o/r/pulls/5 -f base=main --force-anyway
+allow@@curl -s https://api.github.com/repos/o/r/pulls/5
+allow@@curl -s -H "Accept: application/json" https://api.github.com/repos/o/r/pulls?state=open
+allow@@gh api repos/o/r/pulls/5
+allow@@gh api repos/o/r/pulls -X GET -f state=open
+allow@@gh api -X POST repos/o/r/issues/5/comments -f body=x
+allow@@curl -X POST https://example.com/pulls -d @b.json
 TABLE
 
 for MODE in main load; do

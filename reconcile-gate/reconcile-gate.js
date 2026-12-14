@@ -793,6 +793,31 @@ function prAllowlistDenial(cmd) {
     return words.length ? aliasDenial(words) : null;
 }
 
+// Writes to the PR REST endpoints via gh api / curl / wget. Those can create a PR (skipping the pair rule), retarget one
+// (PATCH base) or merge it (PUT .../merge) without ever being a `gh pr` command. Hard deny, like --admin: reads stay allowed.
+// Only the command word and flags are matched; a URL held in a shell variable is unresolvable here (README: known limits).
+const PULLS_API = /(^|\/)repos\/[^/\s]+\/[^/\s]+\/pulls(\/|\?|#|$)/i;
+const WRITE_FLAG = { curl: /^(-[dFT].*|--(data[\w-]*|form[\w-]*|upload-file|json))(=.*)?$/, wget: /^--(post-data|post-file|body-data|body-file)(=.*)?$/,
+    gh: /^(-[fF].*|--(field|raw-field|input))(=.*)?$/ };
+function pullsApiWriteDenial(tokens) {
+    let i = 0;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+    const prog = path.basename(tokens[i] || '');
+    if (!['curl', 'wget', 'gh'].includes(prog)) return null;
+    const args = tokens.slice(i + 1);
+    if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
+    if (!args.some((t) => PULLS_API.test(t.replace(/^[a-z]+:\/\/[^/]+\//i, '')))) return null;
+    let method = null;
+    args.forEach((t, k) => {
+        if (/^(-X|--request|--method)$/.test(t)) method = (args[k + 1] || '').toUpperCase();
+        else if (/^-X./.test(t)) method = t.slice(2).toUpperCase();
+        else if (/^--(request|method)=/.test(t)) method = t.split('=')[1].toUpperCase();
+    });
+    const writes = method ? !['GET', 'HEAD'].includes(method) : args.some((t) => WRITE_FLAG[prog].test(t));
+    return writes ? `reconcile-gate: ${prog} write to a /pulls API endpoint can create, retarget or merge a PR outside the gate (the create pair rule and the --admin deny). ` +
+        'Use the plain gh pr create/edit/merge command (text via --body-file). --force-anyway does not apply.' : null;
+}
+
 function main() {
     if (process.env.RECONCILE_GATE_TEST_THROW === 'main') throw new Error('forced test exception');
     const input = readHookInput();
@@ -834,6 +859,10 @@ function main() {
     }
 
     // Hard denies first, even with --force-anyway: these bypass the review gate.
+    for (const tk of segTokens) {
+        const why = pullsApiWriteDenial(tk);
+        if (why) return deny(why);
+    }
     for (const seg of segs) {
         const [a0, a1] = seg.args;
         if (seg.prog === 'gh' && a0 === 'pr' && a1 === 'merge' &&

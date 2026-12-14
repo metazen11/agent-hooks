@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { contentLanded } = require('../lib/squash-landed.js');
+const { pruneStale } = require('../lib/prune-stale.js');
 
 const PRUNABLE_DAYS = 7;
 const WORKTREE_DIRS = ['/.worktrees/', '/.claude/worktrees/'];
@@ -33,10 +34,10 @@ function trunkRef(root) {
   return TRUNKS.map(t => `origin/${t}`).find(r => git(root, ['rev-parse', '--verify', '-q', `${r}^{commit}`]) !== null) || null;
 }
 
-/** @returns {{root, trunk, unlanded: object[], prunable: object[]}} */
+/** @returns {{root, trunk, unlanded: object[], prunable: object[], pruned: string[]}} pruned = stale registrations removed first */
 function scan(root, now = Math.floor(Date.now() / 1000)) {
   const trunk = trunkRef(root);
-  const out = { root, trunk, unlanded: [], prunable: [] };
+  const out = { root, trunk, unlanded: [], prunable: [], pruned: pruneStale(root) };
   const list = git(root, ['worktree', 'list', '--porcelain']) || '';
   for (const block of list.split('\n\n')) {
     const p = (block.match(/^worktree (.+)$/m) || [])[1];
@@ -57,9 +58,10 @@ function scan(root, now = Math.floor(Date.now() / 1000)) {
 const safe = s => String(s).replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
 
 function format(s) {
-  if (!s.unlanded.length && !s.prunable.length) return '';
+  if (!s.unlanded.length && !s.prunable.length && !s.pruned.length) return '';
   const lines = [`${safe(s.root)}  (trunk: ${safe(s.trunk || 'NONE FOUND')})`];
   for (const w of s.unlanded) lines.push(`  unlanded ${safe(w.path)}  branch=${safe(w.branch)}  ${Number.isNaN(w.ahead) ? '+?' : `+${w.ahead}`} commits`);
+  for (const p of s.pruned) lines.push(`  pruned stale worktree registration ${safe(p)} (directory was gone)`);
   for (const w of s.prunable) lines.push(`  prunable ${safe(w.path)}  branch=${safe(w.branch)}${w.squashed ? '  (squash-landed)' : ''}`);
   if (s.prunable.length) lines.push('  prunable: run landing/post-merge-cleanup.js <pr> from the primary checkout, or git worktree remove <path>');
   return lines.join('\n');

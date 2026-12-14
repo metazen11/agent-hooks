@@ -199,6 +199,36 @@ process.env.PATH = savedPath;
 assert.equal(r.ok, false); assert.match(r.error, /branch delete failed/);
 assert.equal(git(primary, 'rev-parse', 'work/nest2'), nest2Sha, 'moved tip is NOT deleted');
 
+// 4f. stale registrations (worktree dir deleted by hand) are pruned before reporting/cleanup, and reported
+const regs = () => git(primary, 'worktree', 'list', '--porcelain');
+const stale = addWt('stale'); fs.rmSync(stale, { recursive: true });
+const sc = scan(primary);
+assert.deepEqual(sc.pruned, [stale], 'scan reports the stale registration it pruned');
+assert.ok(!sc.unlanded.some(w => w.path === stale), 'stale registration is not "unlanded +?"');
+assert.match(format(sc), /pruned .*work\/stale|pruned .*stale/);
+assert.ok(!regs().includes(stale), 'registration actually gone (read back)');
+assert.deepEqual(scan(primary).pruned, [], 'nothing left to prune');
+
+const stale2 = addWt('stale2'); fs.rmSync(stale2, { recursive: true });
+git(primary, 'branch', 'work/pr-x', 'origin/main');
+pr({ headRefName: 'work/pr-x', headRefOid: git(primary, 'rev-parse', 'work/pr-x') });
+r = cleanup({ pr: 6, cwd: primary, dryRun: true });
+assert.equal(r.ok, true, r.error); assert.ok(r.steps.some(x => x.includes(stale2) && /prune/.test(x)), 'dry run reports the prune');
+assert.ok(regs().includes(stale2), 'dry run does not prune');
+r = cleanup({ pr: 6, cwd: primary });
+assert.equal(r.ok, true, r.error); assert.ok(r.steps.some(x => x.includes(stale2) && /prune/.test(x)), 'cleanup reports what it pruned');
+assert.ok(!regs().includes(stale2), 'cleanup pruned the stale registration');
+
+// 4g. the PR branch checked out in MORE THAN ONE worktree (git needs --force for this): refuse, remove nothing
+const dup = addWt('dup');
+const dup2 = path.join(wtDir, 'dup2');
+git(primary, 'worktree', 'add', '-q', '--force', dup2, 'work/dup');
+pr({ headRefName: 'work/dup', headRefOid: git(primary, 'rev-parse', 'work/dup') });
+r = cleanup({ pr: 7, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /more than one worktree/);
+assert.ok(fs.existsSync(dup) && fs.existsSync(dup2), 'both worktrees untouched');
+assert.ok(git(primary, 'branch', '--list', 'work/dup') !== '', 'branch kept');
+
 // 5. strict argv: exactly one <number|url> + known flags
 assert.deepEqual(parseArgs(['42']), { dryRun: false, repo: undefined, pr: '42' });
 assert.deepEqual(parseArgs(['--dry-run', '--repo', 'o/r', 'https://github.com/o/r/pull/7']), { dryRun: true, repo: 'o/r', pr: 'https://github.com/o/r/pull/7' });
