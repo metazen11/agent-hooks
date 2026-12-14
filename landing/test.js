@@ -227,6 +227,16 @@ r = cleanup({ pr: 6, cwd: primary });
 assert.equal(r.ok, false); assert.ok(regs().includes(stale3), 'guard failure left registrations alone');
 git(primary, 'worktree', 'prune');
 
+// 4f3. a refusal AFTER the repo guards (conflicting backup tag) must not have pruned either
+git(primary, 'branch', 'work/pr-y', 'origin/main');
+git(primary, 'tag', 'backup/work/pr-y-final', sqSha);
+const stale5 = addWt('stale5'); fs.rmSync(stale5, { recursive: true });
+pr({ headRefName: 'work/pr-y', headRefOid: git(primary, 'rev-parse', 'work/pr-y') });
+r = cleanup({ pr: 8, cwd: primary });
+assert.equal(r.ok, false); assert.match(r.error, /already exists at a different commit/);
+assert.ok(regs().includes(stale5), 'late refusal left registrations alone');
+git(primary, 'tag', '-d', 'backup/work/pr-y-final'); git(primary, 'branch', '-D', 'work/pr-y'); git(primary, 'worktree', 'prune');
+
 // 4g. the PR branch checked out in MORE THAN ONE worktree (git needs --force for this): refuse, remove nothing
 const dup = addWt('dup');
 const dup2 = path.join(wtDir, 'dup2');

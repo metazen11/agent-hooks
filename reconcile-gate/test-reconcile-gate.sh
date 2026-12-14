@@ -437,6 +437,11 @@ deny@@xargs -n1 curl -q -X GET https://api.github.com/repos/o/r/pulls/5
 deny@@FOO=/repos/o/r/pulls/1 curl -q https://api.github.com/$FOO
 deny@@timeout 5 curl -q https://api.github.com/repos/o/r/pulls/5
 deny@@curl -s -q -X GET https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q -X PATCH 'https://api.github.com/repos/o/r/{pulls,x}/1' -d @b
+deny@@curl -q -X GET 'https://api.github.com/repos/o/r/p[u]lls/1'
+deny@@curl -X PATCH https://api.github.com/user/x -d @b
+deny@@curl -q -g -X GET 'https://api.github.com/repos/o/r/{pulls,x}/1'
+allow@@curl -q https://api.github.com/user
 TABLE
 
 for MODE in main load; do

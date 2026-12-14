@@ -819,7 +819,7 @@ function pullsApiWriteDenial(tokens) {
     const args = tokens.slice(ci + 1);
     if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
     const names = (t) => { const d = decoded(t).replace(/^[a-z]+:\/\/[^/]+\//i, ''); return [d, path.posix.normalize(d)]; };
-    const targeted = tokens.some((t) => names(t).some((p) => PULLS_API.test(p) || GRAPHQL_API.test(p) || (prog === 'gh' && p.toLowerCase() === 'graphql')));
+    const targeted = tokens.some((t) => /api\.github\.com/i.test(decoded(t)) || names(t).some((p) => PULLS_API.test(p) || GRAPHQL_API.test(p) || (prog === 'gh' && p.toLowerCase() === 'graphql')));
     if (!targeted) return null;
 
     const spec = READ_ONLY[prog];
@@ -835,7 +835,7 @@ function pullsApiWriteDenial(tokens) {
         else if (head !== t && spec.vals.includes(head) && !t.slice(eq + 1).startsWith('@')) continue;
         else if ((t === '-X' || t === '--request' || t === '--method') && prog !== 'wget') { value(); ok = ok && READ_METHOD.test(args[k]); }
         else if (/^(-X|--request=|--method=)/.test(t) && prog !== 'wget') ok = READ_METHOD.test(t.replace(/^(-X|--request=|--method=)/, ''));
-        else if (!t.startsWith('-')) urls++;
+        else if (!t.startsWith('-')) { urls++; if (/[{}[\]]/.test(t)) ok = false; } // curl URL globs can hide the path
         else ok = false;
     }
     if (ok && quiet && urls === (prog === 'gh' ? 2 : 1)) return null; // gh: 'api' + one endpoint

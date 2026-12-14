@@ -107,16 +107,9 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
   if (!ls.ok) return fail(`cannot verify origin/${branch} (ls-remote failed: ${ls.err}); retry`);
   const remoteTip = ls.out ? ls.out.split(/\s+/)[0] : null;
   if (remoteTip && remoteTip !== oid) return fail(`origin/${branch} (${remoteTip.slice(0, 8)}) is not the merged head (${oid.slice(0, 8)}); refusing`);
-  // Only after every guard above has passed: prune registrations whose directory is gone (a detached one is kept, reported).
-  try {
-    const { pruned, kept } = pruneStale(primary, { dryRun });
-    for (const p of pruned) steps.push(`prune stale worktree registration ${p}`);
-    for (const p of kept) steps.push(`kept stale detached worktree registration ${p} (may be the only ref to its commits)`);
-    if (!dryRun && pruned.length) all = worktrees(cwd);
-  } catch (e) { return fail(e.message); }
   const holders = all.filter(w => w.branch === branch && !(dryRun && !fs.existsSync(w.path)));
   if (holders.length > 1) return fail(`branch ${branch} is checked out in more than one worktree (${holders.map(w => w.path).join(', ')}); remove all but one by hand, then retry`);
-  const wt = holders[0];
+  let wt = holders[0];
   const real = f => { try { return fs.realpathSync(f); } catch { return null; } }; // missing dir = stale registration, not a crash
   if (wt && real(wt.path) && real(wt.path) === real(run('git', ['rev-parse', '--show-toplevel'], cwd).out)) {
     return fail(`run from the primary checkout (${primary}), not from the worktree being removed (${wt.path})`);
@@ -137,6 +130,13 @@ function cleanup({ pr, repo, cwd = process.cwd(), dryRun = false }) {
     }
     steps.push(`tag ${tag}`);
   }
+  // Only after EVERY refusal check (repo, trunk, tips, duplicates, dirty, backup tag) has passed, right before mutating: prune registrations whose directory is gone (a detached one is kept, reported).
+  try {
+    const { pruned, kept } = pruneStale(primary, { dryRun });
+    for (const p of pruned) steps.push(`prune stale worktree registration ${p}`);
+    for (const p of kept) steps.push(`kept stale detached worktree registration ${p} (may be the only ref to its commits)`);
+    if (wt && pruned.includes(wt.path)) wt = undefined; // its registration is already gone: nothing to remove
+  } catch (e) { return fail(e.message); }
   if (wt) {
     if (!dryRun) {
       if (real(wt.path)) clearScratch(wt.path);
