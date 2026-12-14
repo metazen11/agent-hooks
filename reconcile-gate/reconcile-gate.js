@@ -793,83 +793,55 @@ function prAllowlistDenial(cmd) {
     return words.length ? aliasDenial(words) : null;
 }
 
-// Guardrail (not a boundary): curl/wget/`gh api` aimed at the PR REST endpoints or GraphQL can create, retarget or merge a
-// PR without being a `gh pr` command. FAIL CLOSED: such a request is allowed only when it is plainly a read: method GET/HEAD
-// (explicit, curl -G, or no method and no body), no file-fed body, no config indirection (-K/--config, wget -e/--config),
-// no `--next` (per-URL option reset), and GraphQL only with an explicit GET/HEAD. A script (python requests, a URL in a
-// shell variable) is invisible to an argv gate; branch protection plus agent-gate is the real boundary.
+const decoded = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
+// Guardrail against ACCIDENTAL agent bypass, not a security boundary (branch protection + agent-gate are the boundary):
+// curl/wget/`gh api` aimed at the PR REST endpoints or GraphQL can create, retarget or merge a PR without being a
+// `gh pr` command. ALLOWLIST, fail closed: if ANY argument (percent-decoded, dot-segments normalized) names a /pulls or
+// graphql endpoint, the command is allowed only when it is the client word itself (no env prefix or wrapper, so no
+// CURL_HOME/WGETRC/GH_*), every token is on a small read-only list, there is exactly one URL, and config files are
+// disabled (curl -q, wget --no-config). Anything unknown is denied; a script or a URL in a shell variable is invisible here.
 const PULLS_API = /(^|\/)repos\/[^/\s]+\/[^/\s]+\/pulls(\/|\?|#|$)/i;
 const GRAPHQL_API = /(^|\/)graphql(\/|\?|#|$)/i;
-// short options that consume a value (a value must never be parsed as a flag)
-const SHORT_VAL = { curl: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', wget: 'oaOietTwQPBDRAXIUl', gh: 'XfFHqtp' };
-const BODY_SHORT = { curl: 'dFT', wget: '', gh: 'fF' };
-const decoded = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
-const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'sudo', 'builtin', 'nice', 'timeout', 'xargs', 'stdbuf', 'caffeinate']);
+const CLIENTS = new Set(['curl', 'wget', 'gh']);
+const READ_METHOD = /^(GET|HEAD)$/i;
+// per client: {flags: no-value options, vals: options taking one value, bundle: chars allowed in a -xyz bundle, need: required flag}
+const READ_ONLY = {
+    curl: { flags: ['--silent', '--show-error', '--fail', '--location', '--include', '--verbose'], vals: ['-H', '--header', '-o', '--output'],
+        bundle: /^-[sSfLiv]+$/, quiet: ['-q', '--disable'] },
+    wget: { flags: ['-q', '--quiet', '-nv', '-S', '--server-response'], vals: ['-O', '--output-document', '--header'], bundle: /^$/, quiet: ['--no-config'] },
+    gh: { flags: ['--paginate', '-i', '--include', '--silent', '--slurp'], vals: ['--jq', '-q', '-H', '--header', '--cache', '-t', '--template'], bundle: /^$/, quiet: [] },
+};
 
 function pullsApiWriteDenial(tokens) {
-    let i = 0;
-    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
-    // Behind a wrapper (env -u X, nice -n 5, ...) its option values are unknowable: fail closed by taking the first client word after it.
-    if (i < tokens.length && WRAPPERS.has(path.basename(tokens[i]))) {
-        const j = tokens.findIndex((t, k) => k > i && ['curl', 'wget', 'gh'].includes(path.basename(t)));
-        if (j < 0) return null;
-        i = j;
-    }
-    const prog = path.basename(tokens[i] || '');
-    if (!['curl', 'wget', 'gh'].includes(prog)) return null;
-    const args = tokens.slice(i + 1);
+    const ci = tokens.findIndex((t) => CLIENTS.has(path.basename(t)));
+    if (ci < 0) return null;
+    const prog = path.basename(tokens[ci]);
+    const args = tokens.slice(ci + 1);
     if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
-    // parse flags, consuming option values so they are never read as flags; operands = the request destinations
-    const operands = [];
-    let method = null, body = false, file = false, at = false, get = false, indirect = false, next = false;
-    const m = (name, full) => full.startsWith(name) || name.startsWith(full); // long options may be abbreviated: over-match
-    const bodyVal = (v) => { body = true; if (/^@|=@/.test(v || '')) at = true; };
-    for (let k = 0; k < args.length; k++) {
+    const names = (t) => { const d = decoded(t).replace(/^[a-z]+:\/\/[^/]+\//i, ''); return [d, path.posix.normalize(d)]; };
+    const targeted = tokens.some((t) => names(t).some((p) => PULLS_API.test(p) || GRAPHQL_API.test(p) || (prog === 'gh' && p.toLowerCase() === 'graphql')));
+    if (!targeted) return null;
+
+    const spec = READ_ONLY[prog];
+    let ok = ci === 0 && tokens.filter((t) => CLIENTS.has(path.basename(t))).length === 1, urls = 0, quiet = spec.quiet.length === 0, k = 0;
+    const value = () => { const v = args[++k]; if (v === undefined || v.startsWith('@')) ok = false; };
+    for (; ok && k < args.length; k++) {
         const t = args[k];
-        if (t === '--') { operands.push(...args.slice(k + 1)); break; }
-        if (t.startsWith('--')) {
-            const eq = t.indexOf('=');
-            const name = (eq < 0 ? t.slice(2) : t.slice(2, eq)).toLowerCase();
-            const inline = eq < 0 ? null : t.slice(eq + 1);
-            const val = () => (inline !== null ? inline : args[++k] || '');
-            if (!name) continue;
-            if (name === 'url') operands.push(val());
-            else if ((prog !== 'wget' && m(name, 'request')) || (prog !== 'curl' && m(name, 'method'))) method = val().toUpperCase();
-            else if (name === 'get') get = true;
-            else if (m(name, 'config') || (prog === 'wget' && m(name, 'execute'))) indirect = true;
-            else if (m(name, 'next')) next = true;
-            else if (m(name, 'input') || m(name, 'upload-file') || m(name, 'post-file') || m(name, 'body-file')) { file = true; body = true; }
-            else if (m(name, 'data') || m(name, 'form') || m(name, 'json') || m(name, 'field') || m(name, 'raw-field') || m(name, 'post-data') || m(name, 'body-data')) bodyVal(val());
-            continue;
-        }
-        if (!t.startsWith('-') || t.length === 1) { operands.push(t); continue; }
-        {
-            for (let c = 1; c < t.length; c++) {
-                const ch = t[c];
-                if (ch === 'G' && prog === 'curl') { get = true; continue; }
-                if (!SHORT_VAL[prog].includes(ch)) continue;
-                const rest = t.slice(c + 1);
-                const v = rest || args[++k] || '';
-                if (ch === 'X' && prog !== 'wget') method = v.toUpperCase();
-                else if (ch === 'K' && prog === 'curl') indirect = true;
-                else if (ch === 'e' && prog === 'wget') indirect = true;
-                else if (ch === 'T' && prog === 'curl') { file = true; body = true; }
-                else if (BODY_SHORT[prog].includes(ch)) bodyVal(v);
-                break;
-            }
-        }
+        const eq = t.indexOf('=');
+        const head = t.startsWith('--') && eq > 0 ? t.slice(0, eq) : t;
+        if (spec.quiet.includes(t)) quiet = true;
+        else if (spec.flags.includes(t) || spec.bundle.test(t)) continue;
+        else if (spec.vals.includes(t)) value();
+        else if (head !== t && spec.vals.includes(head) && !t.slice(eq + 1).startsWith('@')) continue;
+        else if ((t === '-X' || t === '--request' || t === '--method') && prog !== 'wget') { value(); ok = ok && READ_METHOD.test(args[k]); }
+        else if (/^(-X|--request=|--method=)/.test(t) && prog !== 'wget') ok = READ_METHOD.test(t.replace(/^(-X|--request=|--method=)/, ''));
+        else if (!t.startsWith('-')) urls++;
+        else ok = false;
     }
-    const strip = (t) => t.replace(/^[a-z]+:\/\/[^/]+\//i, '');
-    const dest = operands.map(decoded);
-    const graphql = dest.some((t) => GRAPHQL_API.test(strip(t)) || (prog === 'gh' && t.toLowerCase() === 'graphql'));
-    if (!graphql && !dest.some((t) => PULLS_API.test(strip(t)))) return null;
-    let read;
-    if (method !== null) read = method === 'GET' || method === 'HEAD';
-    else read = !graphql && (get || !body);
-    if (read && !indirect && !next && !file && !at) return null;
-    return `reconcile-gate: ${prog} request to a PR (/pulls) or GraphQL API endpoint is not provably a read (method=${method || (body && !get ? 'implied POST' : 'unset')}` +
-        `${indirect ? ', config indirection' : ''}${next ? ', --next' : ''}${file || at ? ', file-fed body' : ''}): it could create, retarget or merge a PR outside the gate. ` +
-        'Use the plain gh pr create/edit/merge command (text via --body-file); reads need an explicit GET. --force-anyway does not apply.';
+    if (ok && quiet && urls === (prog === 'gh' ? 2 : 1)) return null; // gh: 'api' + one endpoint
+    return `reconcile-gate: ${prog} request naming a PR (/pulls) or GraphQL API endpoint is not on the read-only allowlist ` +
+        '(env prefix, wrapper, unknown option, body, @file, --next, config file, several URLs, or a non-GET method). ' +
+        'Use gh pr <sub> directly (text via --body-file); reads: gh api <endpoint> [-X GET] [--jq ...], or curl -q / wget --no-config with one URL. --force-anyway does not apply.';
 }
 
 function main() {

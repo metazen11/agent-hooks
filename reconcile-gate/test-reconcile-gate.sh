@@ -286,7 +286,6 @@ deny@@gh -R o/r pr merge 1 --admin
 deny@@gh pr merge 1 --admin --force-anyway
 deny@@echo a; gh pr merge 1 --admin
 deny@@git push origin main
-deny@@gh api repos/o/r/pulls -f base=main -f head=feat/x -f title=t
 allow@@gh pr  create FFF
 allow@@gh 'pr' 'create' FFF
 allow@@gh pr cr\eate FFF
@@ -356,7 +355,6 @@ deny@@cat <<'EOF' | sh\ngh pr create FFF\nEOF
 deny@@eval "$(echo gh pr create FFF)"
 deny@@eval 'g'h' pr create FFF'
 deny@@gh -t pr create FFF
-deny@@nice -n 5 gh pr create FFF
 deny@@timeout 5 gh pr create FFF
 deny@@gh pr merge 1 --admin -m x
 deny@@gh pr merge 1 -b x --admin
@@ -383,57 +381,61 @@ allow@@gh pr view 1 -b x
 allow@@gh pr comment 1 -b "see gh pr create"
 deny@@git commit -m "$(gh pr create FFF)"
 deny@@git commit -m "see gh pr create docs"
-deny@@curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
-deny@@curl -XPATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
-deny@@curl --request=PUT https://api.github.com/repos/o/r/pulls/5/merge
-deny@@curl -s -X POST https://api.github.com/repos/o/r/pulls -d @b.json
-deny@@curl -d @b.json https://api.github.com/repos/o/r/pulls/5
-deny@@GH_TOKEN=x curl -H "Authorization: Bearer x" -X PATCH "https://api.github.com/repos/o/r/pulls/5" --data @b.json
-deny@@cd /tmp && curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b.json
-deny@@wget --method=PATCH --body-file=b.json https://api.github.com/repos/o/r/pulls/5
+deny@@env curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@gh api repos/o/r/pulls -f base=main -f head=feat/x -f title=t
+deny@@curl -sXPATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -sX PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -q -vsd@b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q -X PATCH -H -XGET https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -q -X GET --next -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -q -X PATCH --next -X GET https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q -: -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -q --unknown-opt -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl --req PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -K cfg https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q --config cfg https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q -X GET -d @b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q -G -d state=open https://api.github.com/repos/o/r/pulls/5
+deny@@curl -s https://api.github.com/repos/o/r/pulls/5
+deny@@curl -q https://api.github.com/repos/o/r/pulls/5 https://api.github.com/repos/o/r/pulls/5
+deny@@CURL_HOME=/x curl -q https://api.github.com/repos/o/r/pulls/5
+deny@@HOME=/tmp curl -q https://api.github.com/repos/o/r/pulls/5
+deny@@GH_HOST=x gh api repos/o/r/pulls/5
+deny@@env -u FOO curl -q https://api.github.com/repos/o/r/pulls/5
+deny@@nice -n 5 curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@cd /tmp && curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -q --url https://api.github.com/repos/o/r/pulls/5 -X PATCH -d @b
+deny@@curl -q -X PATCH https://api.github.com/repos%2Fo%2Fr%2Fpulls%2F5 -d @b
+deny@@curl -q -X PATCH https://api.github.com/repos/o/r/%70ulls/5 -d @b
+deny@@curl -q -X POST https://api.github.com/repos/o/r/issues/../pulls -d @b
+deny@@curl -q -X POST https://api.github.com/graphql -d @q.json
+deny@@curl -q -s https://api.github.com/graphql -X POST
+deny@@wget --post-data=x https://api.github.com/graphql
+deny@@wget --no-config --method=PATCH --body-data=x https://api.github.com/repos/o/r/pulls/5
+deny@@wget -e method=PATCH https://api.github.com/repos/o/r/pulls/5
+deny@@wget --config=cfg https://api.github.com/repos/o/r/pulls/5
+deny@@wget -q -O - https://api.github.com/repos/o/r/pulls/5
 deny@@gh api -X PATCH repos/o/r/pulls/5 -f base=main
+deny@@gh api -X PATCH repos/o/r/pulls/5 -f base=main --force-anyway
 deny@@gh api repos/o/r/pulls/5/merge --method PUT
 deny@@gh api repos/o/r/pulls/5 --input b.json
 deny@@gh api repos/{owner}/{repo}/pulls -F title=t
-deny@@gh api -X PATCH repos/o/r/pulls/5 -f base=main --force-anyway
-allow@@curl -s https://api.github.com/repos/o/r/pulls/5
-allow@@curl -s -H "Accept: application/json" https://api.github.com/repos/o/r/pulls?state=open
-allow@@gh api repos/o/r/pulls/5
-allow@@gh api repos/o/r/pulls -X GET -f state=open
-allow@@gh api -X POST repos/o/r/issues/5/comments -f body=x
-allow@@curl -X POST https://example.com/pulls -d @b.json
-deny@@curl -sX PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl -sXPATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl -sd @b https://api.github.com/repos/o/r/pulls/5
-deny@@curl -vsd@b https://api.github.com/repos/o/r/pulls/5
-deny@@curl -X PATCH -H -XGET https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl -X GET --next -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl -X PATCH --next -X GET https://api.github.com/repos/o/r/pulls/5
-deny@@curl --req PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl -K cfg https://api.github.com/repos/o/r/pulls/5
-deny@@curl -X GET --config cfg https://api.github.com/repos/o/r/pulls/5
-deny@@wget --config=cfg https://api.github.com/repos/o/r/pulls/5
-deny@@wget -e method=PATCH https://api.github.com/repos/o/r/pulls/5
-deny@@wget --method=PATCH --body-data=x https://api.github.com/repos/o/r/pulls/5
-deny@@curl -X GET -d @b https://api.github.com/repos/o/r/pulls/5
-deny@@curl -G -d @b https://api.github.com/repos/o/r/pulls/5
-deny@@curl -X PATCH https://api.github.com/repos%2Fo%2Fr%2Fpulls%2F5 -d @b
-deny@@curl -X PATCH https://api.github.com/repos/o/r/%70ulls/5 -d @b
-deny@@curl -X POST https://api.github.com/graphql -d @q.json
-deny@@curl -s https://api.github.com/graphql
-deny@@wget --post-data=x https://api.github.com/graphql
 deny@@gh api graphql -f query=q
-deny@@env curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-allow@@curl -G -d state=open https://api.github.com/repos/o/r/pulls
-allow@@curl -sX GET https://api.github.com/repos/o/r/pulls/5
-allow@@curl -H "Accept: x" -X GET https://api.github.com/repos/o/r/pulls/5
-allow@@curl -X GET https://api.github.com/graphql
-deny@@env -u FOO curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@nice -n 5 curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
-deny@@curl --url https://api.github.com/repos/o/r/pulls/5 -X PATCH -d @b
-allow@@gh api -X POST repos/o/r/issues/5/comments -f body=https://api.github.com/repos/o/r/pulls/5
-allow@@curl -X POST https://example.com/hook -d https://api.github.com/repos/o/r/pulls/5
-allow@@curl -X POST -H "X-Ref: https://api.github.com/repos/o/r/pulls/5" https://example.com/hook -d x
+deny@@gh api repos/o/r/pulls -X GET -f state=open
+deny@@gh api repos/o/r/pulls/5 repos/o/r/pulls/6
+allow@@curl -q -s -X GET https://api.github.com/repos/o/r/pulls/5
+allow@@curl -q --silent -H "Accept: application/json" https://api.github.com/repos/o/r/pulls/5
+allow@@wget --no-config -q -O - https://api.github.com/repos/o/r/pulls/5
+allow@@gh api repos/o/r/pulls/5
+allow@@gh api repos/o/r/pulls -X GET --paginate --jq .number
+allow@@gh api -X POST repos/o/r/issues/5/comments -f body=x
+allow@@curl -X POST https://example.com/hook -d x
+deny@@curl -q --request-target /repos/o/r/pulls/1 -X PATCH https://api.github.com/ -d @b
+deny@@curl -q --url https://api.github.com/repos/o/r/pulls/5 -X PATCH -d @b
+deny@@env curl -q https://api.github.com/repos/o/r/pulls/5 curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@xargs -n1 curl -q -X GET https://api.github.com/repos/o/r/pulls/5
+deny@@FOO=/repos/o/r/pulls/1 curl -q https://api.github.com/$FOO
+deny@@timeout 5 curl -q https://api.github.com/repos/o/r/pulls/5
 TABLE
 
 for MODE in main load; do

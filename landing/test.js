@@ -220,8 +220,13 @@ assert.deepEqual(sd.pruned, [], 'detached stale registration is not pruned');
 assert.deepEqual(sd.stale, [det], 'but it is reported');
 assert.match(format(sd), /stale .*det.*NOT pruned/);
 assert.ok(regs().includes(det), 'registration kept');
+const stale4 = addWt('stale4'); fs.rmSync(stale4, { recursive: true });
+const sd2 = scan(primary);
+assert.deepEqual([...sd2.stale].sort(), [det, stale4].sort(), 'every unpruned stale path is reported while pruning is blocked');
+assert.ok(!sd2.unlanded.some(w => w.path === stale4), 'blocked ordinary stale entry is not "unlanded +?"');
+assert.deepEqual(sd2.pruned, []);
 git(primary, 'branch', 'rescued-det', detSha); // recover, then the stale entry may go
-assert.deepEqual(scan(primary).stale, [det], 'still held until pruned by hand');
+assert.equal(scan(primary).stale.length, 2, 'still held until pruned by hand');
 git(primary, 'worktree', 'prune');
 
 
