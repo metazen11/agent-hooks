@@ -793,29 +793,79 @@ function prAllowlistDenial(cmd) {
     return words.length ? aliasDenial(words) : null;
 }
 
-// Writes to the PR REST endpoints via gh api / curl / wget. Those can create a PR (skipping the pair rule), retarget one
-// (PATCH base) or merge it (PUT .../merge) without ever being a `gh pr` command. Hard deny, like --admin: reads stay allowed.
-// Only the command word and flags are matched; a URL held in a shell variable is unresolvable here (README: known limits).
+// Guardrail (not a boundary): curl/wget/`gh api` aimed at the PR REST endpoints or GraphQL can create, retarget or merge a
+// PR without being a `gh pr` command. FAIL CLOSED: such a request is allowed only when it is plainly a read: method GET/HEAD
+// (explicit, curl -G, or no method and no body), no file-fed body, no config indirection (-K/--config, wget -e/--config),
+// no `--next` (per-URL option reset), and GraphQL only with an explicit GET/HEAD. A script (python requests, a URL in a
+// shell variable) is invisible to an argv gate; branch protection plus agent-gate is the real boundary.
 const PULLS_API = /(^|\/)repos\/[^/\s]+\/[^/\s]+\/pulls(\/|\?|#|$)/i;
-const WRITE_FLAG = { curl: /^(-[dFT].*|--(data[\w-]*|form[\w-]*|upload-file|json))(=.*)?$/, wget: /^--(post-data|post-file|body-data|body-file)(=.*)?$/,
-    gh: /^(-[fF].*|--(field|raw-field|input))(=.*)?$/ };
+const GRAPHQL_API = /(^|\/)graphql(\/|\?|#|$)/i;
+// short options that consume a value (a value must never be parsed as a flag)
+const SHORT_VAL = { curl: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', wget: 'oaOietTwQPBDRAXIUl', gh: 'XfFHqtp' };
+const BODY_SHORT = { curl: 'dFT', wget: '', gh: 'fF' };
+const decoded = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
+const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'sudo', 'builtin']);
+
 function pullsApiWriteDenial(tokens) {
     let i = 0;
-    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+    for (;;) {
+        while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+        if (i < tokens.length && WRAPPERS.has(path.basename(tokens[i]))) { i++; while (i < tokens.length && tokens[i].startsWith('-')) i++; continue; }
+        break;
+    }
     const prog = path.basename(tokens[i] || '');
     if (!['curl', 'wget', 'gh'].includes(prog)) return null;
     const args = tokens.slice(i + 1);
     if (prog === 'gh' && args.find((t) => !t.startsWith('-')) !== 'api') return null;
-    if (!args.some((t) => PULLS_API.test(t.replace(/^[a-z]+:\/\/[^/]+\//i, '')))) return null;
-    let method = null;
-    args.forEach((t, k) => {
-        if (/^(-X|--request|--method)$/.test(t)) method = (args[k + 1] || '').toUpperCase();
-        else if (/^-X./.test(t)) method = t.slice(2).toUpperCase();
-        else if (/^--(request|method)=/.test(t)) method = t.split('=')[1].toUpperCase();
-    });
-    const writes = method ? !['GET', 'HEAD'].includes(method) : args.some((t) => WRITE_FLAG[prog].test(t));
-    return writes ? `reconcile-gate: ${prog} write to a /pulls API endpoint can create, retarget or merge a PR outside the gate (the create pair rule and the --admin deny). ` +
-        'Use the plain gh pr create/edit/merge command (text via --body-file). --force-anyway does not apply.' : null;
+    const dec = args.map(decoded);
+    const strip = (t) => t.replace(/^[a-z]+:\/\/[^/]+\//i, '');
+    const pulls = dec.some((t) => PULLS_API.test(strip(t)));
+    const graphql = dec.some((t) => GRAPHQL_API.test(strip(t)) || (prog === 'gh' && t.toLowerCase() === 'graphql'));
+    if (!pulls && !graphql) return null;
+    // parse flags, consuming option values so they are never read as flags
+    let method = null, body = false, file = false, at = false, get = false, indirect = false, next = false;
+    const m = (name, full) => full.startsWith(name) || name.startsWith(full); // long options may be abbreviated: over-match
+    const bodyVal = (v) => { body = true; if (/^@|=@/.test(v || '')) at = true; };
+    for (let k = 0; k < args.length; k++) {
+        const t = args[k];
+        if (t === '--') break;
+        if (t.startsWith('--')) {
+            const eq = t.indexOf('=');
+            const name = (eq < 0 ? t.slice(2) : t.slice(2, eq)).toLowerCase();
+            const inline = eq < 0 ? null : t.slice(eq + 1);
+            const val = () => (inline !== null ? inline : args[++k] || '');
+            if (!name) continue;
+            if ((prog !== 'wget' && m(name, 'request')) || (prog !== 'curl' && m(name, 'method'))) method = val().toUpperCase();
+            else if (name === 'get') get = true;
+            else if (m(name, 'config') || (prog === 'wget' && m(name, 'execute'))) indirect = true;
+            else if (m(name, 'next')) next = true;
+            else if (m(name, 'input') || m(name, 'upload-file') || m(name, 'post-file') || m(name, 'body-file')) { file = true; body = true; }
+            else if (m(name, 'data') || m(name, 'form') || m(name, 'json') || m(name, 'field') || m(name, 'raw-field') || m(name, 'post-data') || m(name, 'body-data')) bodyVal(val());
+            continue;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+            for (let c = 1; c < t.length; c++) {
+                const ch = t[c];
+                if (ch === 'G' && prog === 'curl') { get = true; continue; }
+                if (!SHORT_VAL[prog].includes(ch)) continue;
+                const rest = t.slice(c + 1);
+                const v = rest || args[++k] || '';
+                if (ch === 'X' && prog !== 'wget') method = v.toUpperCase();
+                else if (ch === 'K' && prog === 'curl') indirect = true;
+                else if (ch === 'e' && prog === 'wget') indirect = true;
+                else if (ch === 'T' && prog === 'curl') { file = true; body = true; }
+                else if (BODY_SHORT[prog].includes(ch)) bodyVal(v);
+                break;
+            }
+        }
+    }
+    let read;
+    if (method !== null) read = method === 'GET' || method === 'HEAD';
+    else read = !graphql && (get || !body);
+    if (read && !indirect && !next && !file && !at) return null;
+    return `reconcile-gate: ${prog} request to a PR (/pulls) or GraphQL API endpoint is not provably a read (method=${method || (body && !get ? 'implied POST' : 'unset')}` +
+        `${indirect ? ', config indirection' : ''}${next ? ', --next' : ''}${file || at ? ', file-fed body' : ''}): it could create, retarget or merge a PR outside the gate. ` +
+        'Use the plain gh pr create/edit/merge command (text via --body-file); reads need an explicit GET. --force-anyway does not apply.';
 }
 
 function main() {

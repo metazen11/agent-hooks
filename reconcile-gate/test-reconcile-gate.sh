@@ -402,6 +402,32 @@ allow@@gh api repos/o/r/pulls/5
 allow@@gh api repos/o/r/pulls -X GET -f state=open
 allow@@gh api -X POST repos/o/r/issues/5/comments -f body=x
 allow@@curl -X POST https://example.com/pulls -d @b.json
+deny@@curl -sX PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -sXPATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -sd @b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -vsd@b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -X PATCH -H -XGET https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -X GET --next -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -X PATCH --next -X GET https://api.github.com/repos/o/r/pulls/5
+deny@@curl --req PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+deny@@curl -K cfg https://api.github.com/repos/o/r/pulls/5
+deny@@curl -X GET --config cfg https://api.github.com/repos/o/r/pulls/5
+deny@@wget --config=cfg https://api.github.com/repos/o/r/pulls/5
+deny@@wget -e method=PATCH https://api.github.com/repos/o/r/pulls/5
+deny@@wget --method=PATCH --body-data=x https://api.github.com/repos/o/r/pulls/5
+deny@@curl -X GET -d @b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -G -d @b https://api.github.com/repos/o/r/pulls/5
+deny@@curl -X PATCH https://api.github.com/repos%2Fo%2Fr%2Fpulls%2F5 -d @b
+deny@@curl -X PATCH https://api.github.com/repos/o/r/%70ulls/5 -d @b
+deny@@curl -X POST https://api.github.com/graphql -d @q.json
+deny@@curl -s https://api.github.com/graphql
+deny@@wget --post-data=x https://api.github.com/graphql
+deny@@gh api graphql -f query=q
+deny@@env curl -X PATCH https://api.github.com/repos/o/r/pulls/5 -d @b
+allow@@curl -G -d state=open https://api.github.com/repos/o/r/pulls
+allow@@curl -sX GET https://api.github.com/repos/o/r/pulls/5
+allow@@curl -H "Accept: x" -X GET https://api.github.com/repos/o/r/pulls/5
+allow@@curl -X GET https://api.github.com/graphql
 TABLE
 
 for MODE in main load; do

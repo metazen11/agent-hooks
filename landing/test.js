@@ -209,6 +209,22 @@ assert.match(format(sc), /pruned .*work\/stale|pruned .*stale/);
 assert.ok(!regs().includes(stale), 'registration actually gone (read back)');
 assert.deepEqual(scan(primary).pruned, [], 'nothing left to prune');
 
+// a stale DETACHED worktree's registration is the only ref to its commits: never auto-pruned, still reported
+const det = path.join(wtDir, 'det');
+git(primary, 'worktree', 'add', '-q', '--detach', det, 'origin/main');
+git(det, 'commit', '--allow-empty', '-qm', 'only here');
+const detSha = git(det, 'rev-parse', 'HEAD');
+fs.rmSync(det, { recursive: true });
+const sd = scan(primary);
+assert.deepEqual(sd.pruned, [], 'detached stale registration is not pruned');
+assert.deepEqual(sd.stale, [det], 'but it is reported');
+assert.match(format(sd), /stale .*det.*NOT pruned/);
+assert.ok(regs().includes(det), 'registration kept');
+git(primary, 'branch', 'rescued-det', detSha); // recover, then the stale entry may go
+assert.deepEqual(scan(primary).stale, [det], 'still held until pruned by hand');
+git(primary, 'worktree', 'prune');
+
+
 const stale2 = addWt('stale2'); fs.rmSync(stale2, { recursive: true });
 git(primary, 'branch', 'work/pr-x', 'origin/main');
 pr({ headRefName: 'work/pr-x', headRefOid: git(primary, 'rev-parse', 'work/pr-x') });
@@ -218,6 +234,13 @@ assert.ok(regs().includes(stale2), 'dry run does not prune');
 r = cleanup({ pr: 6, cwd: primary });
 assert.equal(r.ok, true, r.error); assert.ok(r.steps.some(x => x.includes(stale2) && /prune/.test(x)), 'cleanup reports what it pruned');
 assert.ok(!regs().includes(stale2), 'cleanup pruned the stale registration');
+
+// 4f2. a PR that fails the repo guard must not prune anything
+const stale3 = addWt('stale3'); fs.rmSync(stale3, { recursive: true });
+pr({ headRefName: 'work/pr-x', url: 'https://github.com/evil/other/pull/1' });
+r = cleanup({ pr: 6, cwd: primary });
+assert.equal(r.ok, false); assert.ok(regs().includes(stale3), 'guard failure left registrations alone');
+git(primary, 'worktree', 'prune');
 
 // 4g. the PR branch checked out in MORE THAN ONE worktree (git needs --force for this): refuse, remove nothing
 const dup = addWt('dup');
