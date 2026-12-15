@@ -71,7 +71,8 @@ def _junit(path):
         return None
     root = ET.parse(path).getroot()
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-    total = sum(int(s.get("tests", 0)) for s in suites)
+    # node's junit reporter puts <testcase> straight under <testsuites>: count the cases too
+    total = max(sum(int(s.get("tests", 0)) for s in suites), sum(1 for _ in root.iter("testcase")))
     red = [c for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None]
     counted = sum(int(s.get("failures", 0)) + int(s.get("errors", 0)) for s in suites)
     return total, max(len(red), counted)  # some reporters record red only in the suite counters
