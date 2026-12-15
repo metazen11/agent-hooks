@@ -49,7 +49,7 @@ class Base(unittest.TestCase):
         )
         if junit and write_xml:
             cases = "".join(f'<testcase classname="{c}" name="{n}"><failure message="x"/></testcase>' for c, n in failures)
-            cases += '<testcase classname="t" name="ok"/>'
+            cases += '<testcase classname="t" name="ok"/>' if tests else ''
             (self.tmp / f"{short}.{junit[0]}.xml").write_text(
                 f'<testsuites><testsuite name="x" tests="{tests}" failures="{len(failures)}">{cases}</testsuite></testsuites>')
         return md
@@ -159,6 +159,17 @@ class Judge(Base):
                 r, calls = self.run_cli(["post", str(md)])
                 self.assertEqual(r.returncode, rc, r.stderr)
                 self.assertEqual([self.field(c, "state") for c in calls], states)
+
+    def test_testcases_directly_under_testsuites_are_counted(self):
+        # node --test-reporter=junit writes <testsuites><testcase/>... with no <testsuite> wrapper
+        md = self.evidence()
+        (self.tmp / f"{SHA[:12]}.1.xml").write_text('<testsuites><testcase name="a"/><testcase name="b"/></testsuites>')
+        r, calls = self.run_cli(["post", str(md)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("2 tests", self.field(calls[0], "description"))
+        (self.tmp / f"{SHA[:12]}.1.xml").write_text('<testsuites><testcase name="a"><failure/></testcase></testsuites>')
+        r, calls = self.run_cli(["post", str(md)])
+        self.assertEqual((r.returncode, self.field(calls[-1], "state")), (1, "failure"))
 
     def test_steps_without_junit_can_pass_and_say_so(self):
         r, calls = self.run_cli(["post", str(self.evidence(junit=()))])
