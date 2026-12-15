@@ -419,6 +419,25 @@ Fixes the claude-mem plugin's PostToolUse hook that causes multi-second hangs af
 
 Re-run after claude-mem plugin updates. See [`MEMORY.md`](MEMORY.md) for full background.
 
+### `bin/local-gate` — hard local gate for merges to main
+
+Stdlib Python 3 + `gh`. Runs the repo's committed `.local-gate.json` steps on HEAD, writes
+`.local-gate/<sha12>.md` evidence (gitignore `.local-gate/`), and posts the `local-gate` commit status on that
+exact SHA. Branch protection on `main` requires the `local-gate` context, so every new push needs a fresh run.
+
+```
+ln -sf ~/_CODING/hooks/bin/local-gate ~/.local/bin/local-gate   # once per machine
+local-gate run            # commit + push first; then run the gate on the pushed HEAD
+local-gate post           # re-post HEAD's evidence (e.g. the run finished before the push)
+local-gate carry <src> <dst>   # same-tree promotion commit inherits <src>'s success
+```
+
+Success only for a full (not `--fast`) run on a clean tree where every step exited 0, every `junit: true`
+step wrote junit with > 0 tests and none red, and HEAD/tree did not change during the run. Dirty or partial
+runs post nothing; red runs post `failure`. Config format and exit codes: `local-gate --help`.
+This repo's own gate: `.local-gate.json` (the same steps as `.github/workflows/test.yml`).
+Tests: `bash bin/test-local-gate.sh`.
+
 ### `bin/asana` — shared Asana REST CLI
 
 Stdlib-only Python 3, one file. Reads the Asana PAT from the macOS login Keychain

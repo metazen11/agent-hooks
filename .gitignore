@@ -15,3 +15,6 @@ node_modules/
 
 # Nested git worktrees
 .worktrees/
+
+# local-gate evidence (bin/local-gate)
+.local-gate/
