@@ -143,6 +143,23 @@ class Judge(Base):
         self.assertEqual(r.returncode, 1)
         self.assertEqual([self.field(c, "state") for c in calls], ["failure"])
 
+    def test_suite_level_failure_counts_are_honoured(self):
+        md = self.evidence()
+        (self.tmp / f"{SHA[:12]}.1.xml").write_text('<testsuite tests="5" failures="0" errors="2"><testcase name="a"/></testsuite>')
+        r, calls = self.run_cli(["post", str(md)])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual([self.field(c, "state") for c in calls], ["failure"])
+
+    def test_malformed_junit_from_a_red_step_posts_failure_from_a_green_step_is_refused(self):
+        for result, rc, states in (("FAIL (exit 1)", 1, ["failure"]), ("PASS", 2, [])):
+            with self.subTest(result=result):
+                (self.tmp / "gh.calls").unlink(missing_ok=True)
+                md = self.evidence(gates={"unit tests": result}, verdict="FAIL" if rc == 1 else "PASS")
+                (self.tmp / f"{SHA[:12]}.1.xml").write_text("<testsuite tests=")
+                r, calls = self.run_cli(["post", str(md)])
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertEqual([self.field(c, "state") for c in calls], states)
+
     def test_steps_without_junit_can_pass_and_say_so(self):
         r, calls = self.run_cli(["post", str(self.evidence(junit=()))])
         self.assertEqual(r.returncode, 0, r.stderr)

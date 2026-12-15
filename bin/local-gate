@@ -73,7 +73,8 @@ def _junit(path):
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
     total = sum(int(s.get("tests", 0)) for s in suites)
     red = [c for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None]
-    return total, len(red)
+    counted = sum(int(s.get("failures", 0)) + int(s.get("errors", 0)) for s in suites)
+    return total, max(len(red), counted)  # some reporters record red only in the suite counters
 
 
 def judge(md):
@@ -94,12 +95,15 @@ def judge(md):
     for name, xml, result in gates:
         if not xml:
             continue
-        got = _junit(md.parent / xml)
+        try:
+            got = _junit(md.parent / xml)
+        except (ET.ParseError, ValueError):
+            got = None
         if got is None:
             if result.startswith("FAIL"):
-                red += 1  # the test step crashed before writing junit: real red evidence, not refusable
+                red += 1  # the step crashed before writing usable junit: real red evidence, posted as failure
                 continue
-            raise RefusedError(f"'{name}' declares junit {xml} but it is missing: the step left no test evidence")
+            raise RefusedError(f"'{name}' junit {xml} is missing or unreadable: the step left no test evidence")
         if got[0] == 0 and not result.startswith("FAIL"):
             raise RefusedError(f"'{name}' examined no tests: a test step that checked nothing is not a pass")
         total, red = total + got[0], red + got[1]
@@ -134,7 +138,7 @@ def post(md, from_gate=False):
             raise RefusedError(f"HEAD moved during the gate run (evidence {sha[:12]}): re-run on one commit")
         if from_gate and _git("status", "--porcelain"):
             raise RefusedError("the tree changed during the gate run (a step edited files?): re-run on a clean tree")
-    except (RefusedError, ET.ParseError) as e:
+    except RefusedError as e:
         return _refused(e)
     if not _post(sha, state, desc):
         print(f"local-gate status NOT posted for {sha[:12]} (is the commit pushed? gh authenticated with write "
