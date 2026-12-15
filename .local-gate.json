@@ -1,0 +1,6 @@
+{
+  "steps": [
+    {"name": "js syntax", "cmd": "find . -name '*.js' -not -path './node_modules/*' -not -path './.git/*' -print0 | xargs -0 -n1 node -c"},
+    {"name": "test-*.sh suites (as CI)", "cmd": "fail=0; for t in $(find . -maxdepth 3 -type f -name 'test-*.sh' -not -path './node_modules/*' -not -path './.git/*' | sort); do echo \"──── $t\"; bash \"$t\" || { echo \"FAILED: $t\"; fail=1; }; done; exit $fail"}
+  ]
+}
