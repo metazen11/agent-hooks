@@ -377,6 +377,9 @@ allow@@gh pr create FFF --body-file f
 allow@@gh pr create FFF --force-anyway
 allow@@gh pr view 1
 allow@@gh pr list
+allow@@cat ~/_CODING/worktrees/pr/x.md; gh issue list
+allow@@gh issue comment 3 --body-file ~/_CODING/worktrees/pr-bodies/x.md
+deny@@cat x; gh pr create FFF --body-file ~/w/pr/x
 allow@@gh pr view 1 -b x
 allow@@gh pr comment 1 -b "see gh pr create"
 deny@@git commit -m "$(gh pr create FFF)"

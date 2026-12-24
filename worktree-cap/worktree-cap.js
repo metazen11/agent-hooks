@@ -286,7 +286,41 @@ function consumeToken(input, common, platform) {
 function lockPath(common) { return path.join(common, 'worktree-cap.lock'); }
 function lockOwnerFile(lock) { return path.join(lock, 'owner.json'); }
 
+function transcriptHasResult(file, toolUseId) {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || !toolUseId) return false;
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
+  return text.split('\n').some(line => line.includes('"tool_result"') && line.includes(JSON.stringify(toolUseId)));
+}
+
+/**
+ * A lock whose owning tool_use already has a tool_result in the SAME session's transcript is finished: the command ran
+ * (PostToolUse should have released it) or was denied by another hook (PostToolUse never fires). Deterministic, no age.
+ */
+function clearFinishedOrphan(common, input) {
+  const owner = readLockOwner(common);
+  if (!owner || !owner.tool_use_id || owner.tool_use_id === (input.tool_use_id || null)) return false;
+  if (owner.session !== sha(String(input.session_id || ''))) return false;
+  if (!transcriptHasResult(input.transcript_path, owner.tool_use_id)) return false;
+  fs.rmSync(lockPath(common), { recursive: true, force: true });
+  return true;
+}
+
+function lockRefPath(input) {
+  return path.join(STATE_DIR, `lockref-${sha(`${input.session_id}\0${input.tool_use_id}`)}.json`);
+}
+
 function acquireLock(common, input) {
+  if (fs.existsSync(lockPath(common))) clearFinishedOrphan(common, input);
+  const record = acquireLockOnce(common, input);
+  if (record && input.tool_use_id) {
+    // Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
+    try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); } catch { /* falls back to recomputation */ }
+  }
+  return record;
+}
+
+function acquireLockOnce(common, input) {
   const lock = lockPath(common);
   const record = { created: Date.now(), session: sha(String(input.session_id || '')), tool_use_id: input.tool_use_id || null };
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -625,6 +659,16 @@ function gitWorktreeAdds(command) {
       (invocation.includes('env') && invocation.some(token => /^(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=/.test(token)));
   };
   const additions = [];
+  // Leading `cd <dir> &&|;` segments change the directory the later git runs in.
+  const cdBefore = index => {
+    const dirs = [];
+    let segStart = 0;
+    for (let i = 0; i < index; i += 1) {
+      if (operators.has(tokens[i])) { segStart = i + 1; continue; }
+      if (i === segStart && tokens[i] === 'cd' && tokens[i + 1] && !operators.has(tokens[i + 1]) && !tokens[i + 1].startsWith('-') && operators.has(tokens[i + 2] || '')) dirs.push(tokens[i + 1]);
+    }
+    return dirs;
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const executable = path.basename(tokens[index]).toLowerCase();
     if (executable !== 'git' && executable !== 'git.exe') continue;
@@ -637,7 +681,7 @@ function gitWorktreeAdds(command) {
     while (cursor < tokens.length && !operators.has(tokens[cursor])) {
       const argument = tokens[cursor];
       if (argument === 'worktree' && tokens[cursor + 1] === 'add') {
-        additions.push({ checkouts, gitDir, unsupported: environmentTarget || (hasCheckoutOption && hasGitDirOption) });
+        additions.push({ cds: cdBefore(index), checkouts, gitDir, unsupported: environmentTarget || (hasCheckoutOption && hasGitDirOption) });
         break;
       }
       if (argument === '-C' || argument === '--git-dir') {
@@ -694,7 +738,9 @@ function targetRepository(input) {
   const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : null;
   if (!addition) return { cwd, gitDir: null };
   if (addition.unsupported || !cwd) return { unsupported: true };
-  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => path.resolve(current, checkout), cwd);
+  const home = dir => (dir === '~' || dir.startsWith('~/') ? path.join(os.homedir(), dir.slice(1)) : dir);
+  const afterCd = (addition.cds || []).reduce((current, dir) => path.resolve(current, home(dir)), cwd);
+  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => path.resolve(current, checkout), afterCd);
   const gitDir = addition.gitDir ? path.resolve(selectedCwd, addition.gitDir) : null;
   return { cwd: selectedCwd, gitDir };
 }
@@ -749,8 +795,14 @@ function main() {
   if (event === 'post-tool' || event === 'claude-post-tool') {
     if (toolName(input) === NATIVE_CREATE_TOOL) { nativeCreatePost(input); return; }
     if (toolName(input) === NATIVE_STATUS_TOOL) { nativeStatusPost(input); return; }
-    const target = targetRepository(input);
-    const common = target.unsupported ? null : commonDir(target.cwd, target.gitDir);
+    let common = null;
+    if (input.tool_use_id) {
+      try { common = JSON.parse(fs.readFileSync(lockRefPath(input), 'utf8')).common; fs.unlinkSync(lockRefPath(input)); } catch { common = null; }
+    }
+    if (!common) {
+      const target = targetRepository(input);
+      common = target.unsupported ? null : commonDir(target.cwd, target.gitDir);
+    }
     if (common) releaseLock(common, input);
     return;
   }
