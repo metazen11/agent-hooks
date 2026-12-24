@@ -49,19 +49,28 @@ test('destructive text inside quotes stays denied (sh -c, ssh, python -c, node -
     assert.strictEqual(run(cwd, c).allow, false, c);
   }
 });
-test('chained relative retargets resolve against the evolving directory', () => {
+test('relative `..` retargets are refused (see the `..` test); plain cd + branch -D is evidenced', () => {
   const work = repoWithBranch();
   fs.mkdirSync(path.join(work, 'sub'));
   g(work, 'tag', 'backup/b', 'b');
-  assert.strictEqual(run(work, `cd sub && git -C .. ${BD} b`).allow, true);
-  assert.strictEqual(run(os.tmpdir(), `cd sub && git -C .. ${BD} b`).allow, false, 'no such dir from tmpdir');
+  assert.strictEqual(run(work, `cd sub && git -C .. ${BD} b`).allow, false, '.. is refused even with a tag');
+  assert.strictEqual(run(work, `cd sub && git ${BD} b`).allow, true, 'sub is inside the tagged repo');
 });
-test('symlinked cd then relative -C resolves physically (tag in the lexical parent must not back it)', () => {
+test('symlinked cd resolves physically (tag in the lexical parent must not back it)', () => {
   const target = repoWithBranch();           // real repo holding branch b (no tag)
   const real = path.join(target, 'sub'); fs.mkdirSync(real);
   const meta = repoWithBranch(); g(meta, 'tag', 'backup/b', 'b'); // lexical parent has a tagged b
   fs.symlinkSync(real, path.join(meta, 'link'));
-  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git -C .. ${BD} b`).allow, false);
+  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git ${BD} b`).allow, false);
   g(target, 'tag', 'backup/b', 'b');
-  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git -C .. ${BD} b`).allow, true);
+  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git ${BD} b`).allow, true);
+});
+test('a `..` component in -C / cd operands gives no evidence (symlink differential)', () => {
+  const target = repoWithBranch(); const real = path.join(target, 'sub'); fs.mkdirSync(real);
+  const meta = repoWithBranch();
+  fs.symlinkSync(real, path.join(meta, 'link'));
+  g(target, 'tag', 'backup/b', 'b'); g(meta, 'tag', 'backup/b', 'b'); // both candidate repos are "backed"
+  assert.strictEqual(run(os.tmpdir(), `git -C ${meta}/link/.. ${BD} b`).allow, false);
+  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link/.. && git ${BD} b`).allow, false);
+  assert.strictEqual(run(meta, `git -C link/.. ${BD} b`).allow, false);
 });

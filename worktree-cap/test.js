@@ -194,8 +194,10 @@ try {
 
   const repoA = path.join(temp, 'repo-a');
   const repoB = path.join(temp, 'repo-b');
-  assert.equal(targetRepository({ cwd: temp, tool_input: { command: `git -C ${repoA} -C ../repo-b worktree add ../new-wt` } }).cwd,
-    repoB, 'repeated relative -C resolves each path from the previous Git checkout');
+  assert.equal(targetRepository({ cwd: temp, tool_input: { command: `git -C ${repoA} -C ../repo-b worktree add ../new-wt` } }).unsupported,
+    true, 'a `..` operand is unsupported (agent-hooks#78: shell/git/path.resolve disagree after a symlink)');
+  assert.equal(targetRepository({ cwd: temp, tool_input: { command: `git -C ${repoA} -C repo-b worktree add ../new-wt` } }).cwd,
+    path.join(repoA, 'repo-b'), 'repeated relative -C resolves each path from the previous Git checkout');
 
   assert.equal(ownerIntent('Use an isolated worktree for this task.'), true, 'natural imperative owner request needs no special marker');
   assert.equal(ownerIntent('Should I create a worktree?'), false, 'a question does not authorize creation');

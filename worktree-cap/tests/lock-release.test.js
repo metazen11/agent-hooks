@@ -108,10 +108,10 @@ test('two concurrent recoveries of one finished orphan: exactly one proceeds, no
   assert.equal(fs.existsSync(lock(sub)), false);
 });
 
-test('symlinked cd then relative -C locks the physical repo', () => {
+test('symlinked cd locks the physical repo', () => {
   const real = path.join(sub, 'inner'); fs.mkdirSync(real, { recursive: true });
   fs.symlinkSync(real, path.join(meta, 'link2'));
-  const cmd = 'cd link2 && git -C .. worktree add ../w';
+  const cmd = 'cd link2 && git worktree add ../w';
   authorize(sub); authorize(meta);
   assert.equal(denied(pre(meta, cmd, 'tu-sym')), false);
   assert.equal(fs.existsSync(lock(sub)), true, 'physical parent (sub) is locked');
@@ -128,4 +128,62 @@ test('lock-reference persistence failure denies and leaves no lock', () => {
   authorize(sub);
   assert.equal(denied(pre(meta, 'git -C sub worktree add ../r', id)), true);
   assert.equal(fs.existsSync(lock(sub)), false, 'lock released after the failed reference write');
+});
+
+test('a `..` component in -C / cd / --git-dir operands is unsupported: denied, nothing locked', () => {
+  const real = path.join(sub, 'inner2'); fs.mkdirSync(real, { recursive: true });
+  fs.symlinkSync(real, path.join(meta, 'link3'));
+  for (const cmd of ['git -C link3/.. worktree add ../w', 'cd link3/.. && git worktree add ../w', 'git --git-dir=link3/../.git worktree add ../w',
+    'git -C .. worktree add ../w']) {
+    authorize(sub); authorize(meta);
+    assert.equal(denied(pre(meta, cmd, 'tu-dots')), true, cmd);
+    assert.equal(fs.existsSync(lock(sub)) || fs.existsSync(lock(meta)), false, `no lock: ${cmd}`);
+  }
+});
+
+test('prefix before git must be empty or exactly `cd <literal-dir> &&`: every other form is denied', () => {
+  for (const cmd of ['(cd sub && git worktree add ../x)', '{ cd sub; git worktree add ../x; }', 'echo $(cd sub && git worktree add ../x)',
+    '`cd sub` git worktree add ../x', 'env -C sub git worktree add ../x', 'env --chdir=sub git worktree add ../x', 'popd && git worktree add ../x',
+    'cd ~ && git worktree add ../x', 'cd $HOME && git worktree add ../x', 'cd "sub" ; git worktree add ../x', 'git fetch && git worktree add ../x',
+    'true || git worktree add ../x', 'cat x | git worktree add ../x']) {
+    authorize(sub); authorize(meta);
+    assert.equal(denied(pre(meta, cmd, 'tu-prefix')), true, cmd);
+    assert.equal(fs.existsSync(lock(sub)) || fs.existsSync(lock(meta)), false, `no lock: ${cmd}`);
+  }
+});
+
+test('recovery mutex: an acquirer is denied while a live recovery holds it; a dead holder is cleared', () => {
+  const mutex = path.join(sub, '.git', 'worktree-cap.recover');
+  fs.mkdirSync(mutex);
+  fs.writeFileSync(path.join(mutex, 'owner.json'), JSON.stringify({ pid: process.pid }));
+  authorize(sub);
+  assert.equal(denied(pre(meta, 'git -C sub worktree add ../m', 'tu-mx1')), true, 'live holder blocks');
+  assert.equal(fs.existsSync(lock(sub)), false);
+  fs.writeFileSync(path.join(mutex, 'owner.json'), JSON.stringify({ pid: 2147483646 }));
+  authorize(sub);
+  assert.equal(denied(pre(meta, 'git -C sub worktree add ../m', 'tu-mx2')), false, 'dead holder cleared');
+  post(meta, 'git -C sub worktree add ../m', 'tu-mx2');
+  assert.equal(fs.existsSync(mutex), false);
+});
+
+test('three concurrent: two recoverers and a foreign-session acquirer -> exactly one holds the lock afterwards', async () => {
+  const cmd = 'git -C sub worktree add ../q';
+  authorize(sub);
+  assert.equal(denied(pre(meta, cmd, 'tu-c-owner')), false);
+  const transcript = path.join(tmp, 'c3.jsonl');
+  fs.writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-c-owner"}]}}\n');
+  authorize(sub);
+  const go = (sess, id) => new Promise(resolve => {
+    const c = require('node:child_process').spawn(process.execPath, [hook, 'claude-pretool'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = ''; c.stdout.on('data', d => { out += d; });
+    c.on('close', () => resolve(out));
+    c.stdin.end(JSON.stringify({ session_id: sess, cwd: meta, tool_use_id: id, transcript_path: transcript, tool_name: 'Bash', tool_input: { command: cmd } }));
+  });
+  const outs = await Promise.all([go(SESS, 'tu-c-a'), go(SESS, 'tu-c-b'), go('other-session-1', 'tu-c-x')]);
+  assert.ok(outs.filter(o => !o.includes('"deny"')).length <= 1, outs.join(' | '));
+  assert.equal(fs.existsSync(path.join(sub, '.git', 'worktree-cap.recover')), false, 'mutex removed');
+  if (fs.existsSync(lock(sub))) {
+    const owner = JSON.parse(fs.readFileSync(path.join(lock(sub), 'owner.json'), 'utf8'));
+    post(meta, cmd, owner.tool_use_id);
+  }
 });

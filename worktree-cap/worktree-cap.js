@@ -275,12 +275,16 @@ function consumeToken(input, common, platform) {
   const file = tokenPath(input, common, platform);
   if (!file) return false;
   ensureStateDir();
-  let token;
-  try { token = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
-  if (!token || token.common_hash !== sha(common) || token.used || !Number.isFinite(token.expires) || token.expires < Date.now()) return false;
-  if (platform === 'codex' && token.turn_id !== input.turn_id) return false;
-  token.used = true;
-  try { atomicJson(file, token); return true; } catch { return false; }
+  // Atomic: only one concurrent consumer can rename the token away; a token that fails validation is put back.
+  const aside = `${file}.used-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try { fs.renameSync(file, aside); } catch { return false; }
+  let token = null;
+  try { token = JSON.parse(fs.readFileSync(aside, 'utf8')); } catch { /* malformed: discard below */ }
+  const valid = token && token.common_hash === sha(common) && !token.used && Number.isFinite(token.expires) && token.expires >= Date.now()
+    && !(platform === 'codex' && token.turn_id !== input.turn_id);
+  if (valid || !token) { try { fs.unlinkSync(aside); } catch { /* best effort */ } return !!valid; }
+  try { fs.renameSync(aside, file); } catch { try { fs.unlinkSync(aside); } catch { /* best effort */ } }
+  return false;
 }
 
 function lockPath(common) { return path.join(common, 'worktree-cap.lock'); }
@@ -293,9 +297,28 @@ function transcriptHasResult(file, toolUseId) {
   return text.split('\n').some(line => line.includes('"tool_result"') && line.includes(JSON.stringify(toolUseId)));
 }
 
+function recoverPath(common) { return path.join(common, 'worktree-cap.recover'); }
+
+/** The recovery mutex is held by a live process, or is unreadable/foreign (fail closed). A dead holder's mutex is removed. */
+function recoveryBusy(common) {
+  const mutex = recoverPath(common);
+  if (!fs.existsSync(mutex)) return false;
+  let holder = null;
+  try { holder = JSON.parse(fs.readFileSync(path.join(mutex, 'owner.json'), 'utf8')).pid; } catch { /* mid-creation */ }
+  if (Number.isInteger(holder)) {
+    try { process.kill(holder, 0); return true; } catch (error) {
+      if (error.code === 'ESRCH') { fs.rmSync(mutex, { recursive: true, force: true }); return false; }
+      return true;
+    }
+  }
+  return true;
+}
+
 /**
  * A lock whose owning tool_use already has a tool_result in the SAME session's transcript is finished: the command ran
  * (PostToolUse should have released it) or was denied by another hook (PostToolUse never fires). Deterministic, no age.
+ * Takeover is serialized by an exclusive recovery mutex that acquireLock also honours; the lock is never moved, and is
+ * removed only after re-reading owner.json under the mutex and proving it is still the expected finished owner.
  */
 function clearFinishedOrphan(common, input) {
   const owner = readLockOwner(common);
@@ -303,17 +326,15 @@ function clearFinishedOrphan(common, input) {
   if (!owner || owner.native_create || !owner.tool_use_id || owner.tool_use_id === (input.tool_use_id || null)) return false;
   if (owner.session !== sha(String(input.session_id || ''))) return false;
   if (!transcriptHasResult(input.transcript_path, owner.tool_use_id)) return false;
-  // Atomic takeover: move the lock aside, re-verify the owner INSIDE the moved dir, delete only if still the finished one.
-  const aside = `${lockPath(common)}.recover-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  try { fs.renameSync(lockPath(common), aside); } catch { return false; }
-  let moved = null;
-  try { moved = JSON.parse(fs.readFileSync(lockOwnerFile(aside), 'utf8')); } catch { /* unreadable: put it back */ }
-  if (moved && moved.session === owner.session && moved.tool_use_id === owner.tool_use_id && !moved.native_create) {
-    fs.rmSync(aside, { recursive: true, force: true });
+  const mutex = recoverPath(common);
+  try { fs.mkdirSync(mutex, { mode: 0o700 }); } catch { return false; }
+  try {
+    fs.writeFileSync(path.join(mutex, 'owner.json'), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+    const again = readLockOwner(common);
+    if (!again || again.native_create || again.session !== owner.session || again.tool_use_id !== owner.tool_use_id) return false;
+    fs.rmSync(lockPath(common), { recursive: true, force: true });
     return true;
-  }
-  try { fs.renameSync(aside, lockPath(common)); } catch { /* a new lock won the slot: leave the displaced dir aside, deny stays fail-closed */ }
-  return false;
+  } finally { fs.rmSync(mutex, { recursive: true, force: true }); }
 }
 
 function lockRefPath(input) {
@@ -321,8 +342,12 @@ function lockRefPath(input) {
 }
 
 function acquireLock(common, input) {
+  if (recoveryBusy(common)) return null;
   if (fs.existsSync(lockPath(common))) clearFinishedOrphan(common, input);
-  return acquireLockOnce(common, input);
+  const record = acquireLockOnce(common, input);
+  // A recovery may have started between the check above and our mkdir: back off (it re-reads the owner under its mutex).
+  if (record && recoveryBusy(common)) { releaseLock(common, input); return null; }
+  return record;
 }
 
 // Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
@@ -671,13 +696,14 @@ function gitWorktreeAdds(command) {
       (invocation.includes('env') && invocation.some(token => /^(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=/.test(token)));
   };
   const additions = [];
-  // `cd <dir> &&` is followed ONLY as the very first segment. A cd anywhere else (after `;`, `||`, `|`, another
-  // command, or a second cd), pushd or popd makes the git's directory unknowable here: unsupported, denied in preflight.
-  const dirChangers = new Set(['cd', 'pushd', 'popd']);
+  // Prefix rule (fail closed): the tokens before `git` must be EMPTY or exactly `cd <literal-dir> &&`. Anything else
+  // (pushd/popd, env -C/--chdir, subshells, braces, ;, ||, |, other commands, a second cd) => unsupported => denied.
+  // Quote metadata is gone after tokenizing, so a dir that the shell could expand (~ $ ` glob) is also unsupported.
+  const LITERAL_DIR = /^[A-Za-z0-9_.\/@+,:=%-]+$/;
   const cdBefore = index => {
     const before = tokens.slice(0, index);
-    if (!before.some(token => dirChangers.has(token))) return { dirs: [], bad: false };
-    const leading = before.length === 3 && before[0] === 'cd' && before[2] === '&&' && !operators.has(before[1]) && !before[1].startsWith('-');
+    if (!before.length) return { dirs: [], bad: false };
+    const leading = before.length === 3 && before[0] === 'cd' && before[2] === '&&' && LITERAL_DIR.test(before[1]) && !before[1].startsWith('-');
     return leading ? { dirs: [before[1]], bad: false } : { dirs: [], bad: true };
   };
   for (let index = 0; index < tokens.length; index += 1) {
@@ -750,15 +776,21 @@ function targetRepository(input) {
   const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : null;
   if (!addition) return { cwd, gitDir: null };
   if (addition.unsupported || !cwd) return { unsupported: true };
-  const home = dir => (dir === '~' || dir.startsWith('~/') ? path.join(os.homedir(), dir.slice(1)) : dir);
-  // Each hop is resolved PHYSICALLY: `cd link && git -C ..` leaves the kernel in link's real parent, not the lexical one.
-  const hop = (current, dir) => {
-    if (current === null) return null;
-    try { return fs.realpathSync(path.resolve(current, home(dir))); } catch { return null; }
-  };
-  const afterCd = (addition.cds || []).reduce(hop, cwd);
-  const selectedCwd = (addition.checkouts || []).reduce(hop, afterCd);
-  if (selectedCwd === null) return { unsupported: true };
+  // cd target: physical path via the filesystem (failure => unsupported). -C hops: physical when the dir exists, else
+  // lexical (git itself will fail on a missing dir). Literal dirs only: ~ $ ` glob could expand differently in the shell.
+  const literal = dir => /^[A-Za-z0-9_.\/@+,:=%-]+$/.test(dir);
+  // A `..` after a symlink resolves differently in the shell, git and path.resolve: any `..` component is unsupported.
+  const dotdot = dir => dir.split('/').includes('..');
+  if ([...(addition.cds || []), ...(addition.checkouts || [])].some(dir => !literal(dir) || dotdot(dir))) return { unsupported: true };
+  if (addition.gitDir && dotdot(addition.gitDir)) return { unsupported: true };
+  let afterCd = cwd;
+  for (const dir of addition.cds || []) {
+    try { afterCd = fs.realpathSync.native(path.isAbsolute(dir) ? dir : `${afterCd}/${dir}`); } catch { return { unsupported: true }; }
+  }
+  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => {
+    const raw = path.isAbsolute(checkout) ? checkout : `${current}/${checkout}`;
+    try { return fs.realpathSync.native(raw); } catch { return path.resolve(raw); }
+  }, afterCd);
   const gitDir = addition.gitDir ? path.resolve(selectedCwd, addition.gitDir) : null;
   return { cwd: selectedCwd, gitDir };
 }
