@@ -32,7 +32,7 @@ work. A checkout does not block when any of these is true:
 
 Every checkout still counts toward the limit. An unreadable status blocks
 unless the checkout is held. The refusal names each blocking path, why it
-blocks, and how to clear it. Admission stops reading after 7.5 seconds and
+blocks, and how to clear it. The hook stops running Git after 7.5 seconds and
 refuses, because a hook that hits the host's 10-second timeout does not block.
 
 Known limits: another tool that rewrites the index (an editor's background

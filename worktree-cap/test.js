@@ -18,7 +18,7 @@ const fakeGit = path.join(fakeBin, 'git');
 fs.writeFileSync(fakeGit, `#!/bin/sh
 case "$*" in
   *"rev-parse --show-toplevel"*) printf '%s\\n' '${temp}' ;;
-  *"rev-parse --git-common-dir"*) printf '%s\\n' "\${WORKTREE_TEST_COMMON:-${temp}/.git}" ;;
+  *"rev-parse --git-common-dir"*) if [ "$WORKTREE_TEST_MODE" = slow-status ]; then sleep 4; fi; printf '%s\\n' "\${WORKTREE_TEST_COMMON:-${temp}/.git}" ;;
   *"ls-remote origin refs/heads/main refs/heads/master refs/heads/dev refs/heads/develop"*)
     if [ "$WORKTREE_TEST_MODE" = remote-unavailable ]; then exit 1; fi
     if [ "$WORKTREE_TEST_MODE" = stale-origin ]; then

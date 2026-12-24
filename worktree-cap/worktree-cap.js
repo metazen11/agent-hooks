@@ -11,7 +11,7 @@ const { contentLanded } = require('../lib/squash-landed.js');
 const CAP = 10;
 /** A checkout touched this recently is someone's live work, not sprawl. */
 const ACTIVE_MS = 2 * 60 * 60 * 1000;
-/** Admission must answer inside the installed 10 s PreToolUse timeout: a hook that times out does not block. */
+/** A PreToolUse call must answer inside its installed 10 s timeout: a hook that times out does not block. */
 const ADMISSION_MS = 7500;
 const GIT_TIMEOUT_MS = 5000;
 let admissionDeadline = Infinity;
@@ -283,8 +283,9 @@ function blockingReason(entry, common, target, tips) {
 
 /** Null when a new worktree may be created; else the refusal. Bounded in time; whatever is unread by then blocks. */
 function worktreeAdmission(common) {
-  admissionDeadline = Date.now() + ADMISSION_MS;
-  try { return admissionRefusal(common); } finally { admissionDeadline = Infinity; }
+  const callerDeadline = admissionDeadline;
+  admissionDeadline = Math.min(callerDeadline, Date.now() + ADMISSION_MS);
+  try { return admissionRefusal(common); } finally { admissionDeadline = callerDeadline; }
 }
 
 function admissionRefusal(common) {
@@ -825,6 +826,8 @@ function createClaudeWorktree(input) {
 
 function main() {
   const event = process.argv[2];
+  // The clock starts here, not at admission: resolving the repository runs Git too.
+  if (['codex', 'claude-pretool'].includes(event)) admissionDeadline = Date.now() + ADMISSION_MS;
   const input = readInput();
   if (event === 'codex-user-prompt') { issueToken(input, 'codex'); return; }
   if (event === 'claude-user-prompt') { issueToken(input, 'claude'); return; }
