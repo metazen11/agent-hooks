@@ -56,3 +56,12 @@ test('chained relative retargets resolve against the evolving directory', () => 
   assert.strictEqual(run(work, `cd sub && git -C .. ${BD} b`).allow, true);
   assert.strictEqual(run(os.tmpdir(), `cd sub && git -C .. ${BD} b`).allow, false, 'no such dir from tmpdir');
 });
+test('symlinked cd then relative -C resolves physically (tag in the lexical parent must not back it)', () => {
+  const target = repoWithBranch();           // real repo holding branch b (no tag)
+  const real = path.join(target, 'sub'); fs.mkdirSync(real);
+  const meta = repoWithBranch(); g(meta, 'tag', 'backup/b', 'b'); // lexical parent has a tagged b
+  fs.symlinkSync(real, path.join(meta, 'link'));
+  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git -C .. ${BD} b`).allow, false);
+  g(target, 'tag', 'backup/b', 'b');
+  assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link && git -C .. ${BD} b`).allow, true);
+});

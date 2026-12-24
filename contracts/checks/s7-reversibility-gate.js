@@ -20,6 +20,7 @@
 
 'use strict';
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -117,7 +118,11 @@ function hasBackupTag(cwd, sha) {
 // (plain literal paths only) so the tag lookup reads the repo that is actually rewritten.
 const DIR = '([\\w.\\/~+@-]+)';
 function retarget(command, cwd) {
-  const step = (from, d) => path.resolve(from, d === '~' || d.startsWith('~/') ? path.join(os.homedir(), d.slice(1)) : d);
+  // Physical resolution per hop (the kernel cwd after `cd link` is link's real path); null = unresolvable => no evidence.
+  const step = (from, d) => {
+    if (from === null) return null;
+    try { return fs.realpathSync(path.resolve(from, d === '~' || d.startsWith('~/') ? path.join(os.homedir(), d.slice(1)) : d)); } catch { return null; }
+  };
   let c = command; let dir = cwd; let m;
   while ((m = new RegExp(`^cd\\s+${DIR}\\s*&&\\s*`).exec(c))) { dir = step(dir, m[1]); c = c.slice(m[0].length); }
   while ((m = new RegExp(`^git\\s+-C\\s+${DIR}\\s+`).exec(c))) { dir = step(dir, m[1]); c = `git ${c.slice(m[0].length)}`; }
@@ -161,7 +166,7 @@ function pushBacked(toks, cwd) {
 function backed(id, raw, startCwd) {
   if (!startCwd) return false;
   const { command, cwd } = retarget(raw.trim(), startCwd);
-  if ( /[\r\n]/.test(command) || NOT_SINGLE.test(command)) return false;
+  if (!cwd || /[\r\n]/.test(command) || NOT_SINGLE.test(command)) return false;
   const [git_, verb, ...rest] = command.split(/\s+/);
   if (git_ !== 'git' || verb !== GIT_REWRITE_VERB[id]) return false;
   if (verb === 'push') return pushBacked(rest, cwd);

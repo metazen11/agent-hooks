@@ -104,4 +104,28 @@ test('two concurrent recoveries of one finished orphan: exactly one proceeds, no
   const owner = JSON.parse(fs.readFileSync(path.join(lock(sub), 'owner.json'), 'utf8'));
   assert.match(owner.tool_use_id, /^tu-race-[ab]$/);
   assert.deepEqual(fs.readdirSync(path.join(sub, '.git')).filter(n => n.includes('worktree-cap.lock.')), []);
+  post(meta, cmd, owner.tool_use_id);
+  assert.equal(fs.existsSync(lock(sub)), false);
+});
+
+test('symlinked cd then relative -C locks the physical repo', () => {
+  const real = path.join(sub, 'inner'); fs.mkdirSync(real, { recursive: true });
+  fs.symlinkSync(real, path.join(meta, 'link2'));
+  const cmd = 'cd link2 && git -C .. worktree add ../w';
+  authorize(sub); authorize(meta);
+  assert.equal(denied(pre(meta, cmd, 'tu-sym')), false);
+  assert.equal(fs.existsSync(lock(sub)), true, 'physical parent (sub) is locked');
+  assert.equal(fs.existsSync(lock(meta)), false, 'lexical parent (meta) is not');
+  post(meta, cmd, 'tu-sym');
+  assert.equal(fs.existsSync(lock(sub)), false);
+});
+
+test('lock-reference persistence failure denies and leaves no lock', () => {
+  const crypto = require('node:crypto');
+  const id = 'tu-refail';
+  const ref = path.join(tmp, 'state', 'worktree-cap', `lockref-${crypto.createHash('sha256').update(`${SESS}\0${id}`).digest('hex')}.json`);
+  fs.mkdirSync(path.join(ref, 'blocker'), { recursive: true }); // rename onto a non-empty dir fails
+  authorize(sub);
+  assert.equal(denied(pre(meta, 'git -C sub worktree add ../r', id)), true);
+  assert.equal(fs.existsSync(lock(sub)), false, 'lock released after the failed reference write');
 });

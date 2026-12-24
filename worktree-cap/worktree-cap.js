@@ -328,8 +328,8 @@ function acquireLock(common, input) {
 // Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
 // Written only where the generic PostToolUse release applies (a held direct-add lock), and removed with it.
 function recordLockRef(common, input) {
-  if (!input.tool_use_id) return;
-  try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); } catch { /* falls back to recomputation */ }
+  if (!input.tool_use_id) return false;
+  try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); return true; } catch { return false; }
 }
 
 function acquireLockOnce(common, input) {
@@ -751,8 +751,14 @@ function targetRepository(input) {
   if (!addition) return { cwd, gitDir: null };
   if (addition.unsupported || !cwd) return { unsupported: true };
   const home = dir => (dir === '~' || dir.startsWith('~/') ? path.join(os.homedir(), dir.slice(1)) : dir);
-  const afterCd = (addition.cds || []).reduce((current, dir) => path.resolve(current, home(dir)), cwd);
-  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => path.resolve(current, checkout), afterCd);
+  // Each hop is resolved PHYSICALLY: `cd link && git -C ..` leaves the kernel in link's real parent, not the lexical one.
+  const hop = (current, dir) => {
+    if (current === null) return null;
+    try { return fs.realpathSync(path.resolve(current, home(dir))); } catch { return null; }
+  };
+  const afterCd = (addition.cds || []).reduce(hop, cwd);
+  const selectedCwd = (addition.checkouts || []).reduce(hop, afterCd);
+  if (selectedCwd === null) return { unsupported: true };
   const gitDir = addition.gitDir ? path.resolve(selectedCwd, addition.gitDir) : null;
   return { cwd: selectedCwd, gitDir };
 }
@@ -770,8 +776,9 @@ function preflight(input, event, platform) {
     const admission = worktreeAdmission(common);
     if (admission) deny(event, admission);
     if (!consumeToken(input, common, platform)) deny(event, 'No unexpired owner-intent request is available for this repository and turn.');
+    // No durable lock reference => PostToolUse could release the wrong repo after a `cd`: fail closed, lock released below.
+    if (!recordLockRef(common, input)) deny(event, 'Cannot persist the worktree lock reference (state directory unwritable); worktree creation is denied. Fix: check XDG_STATE_HOME permissions and free space.');
     keepLock = true;
-    recordLockRef(common, input);
   } finally {
     if (!keepLock) releaseLock(common, input);
   }
