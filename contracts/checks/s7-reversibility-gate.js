@@ -124,7 +124,7 @@ function retarget(command, cwd) {
   let c = command; let dir = cwd; let m;
   const cFlags = [];
   while ((m = new RegExp(`^cd\\s+${DIR}\\s*&&\\s*`).exec(c))) {
-    if (cFlags.length || dir === null || hasDotDot(m[1])) return { command: c, cwd: null, cFlags };
+    if (cFlags.length || dir === null || hasDotDot(m[1]) || m[1].startsWith('-')) return { command: c, cwd: null, cFlags };
     try { dir = fs.realpathSync.native(path.isAbsolute(m[1]) ? m[1] : `${dir}/${m[1]}`); } catch { return { command: c, cwd: null, cFlags }; }
     c = c.slice(m[0].length);
   }

@@ -161,9 +161,14 @@ test('recovery mutex: an acquirer is denied while a live recovery holds it; a de
   assert.equal(fs.existsSync(lock(sub)), false);
   fs.writeFileSync(path.join(mutex, 'owner.json'), JSON.stringify({ pid: 2147483646 }));
   authorize(sub);
-  assert.equal(denied(pre(meta, 'git -C sub worktree add ../m', 'tu-mx2')), false, 'dead holder cleared');
-  post(meta, 'git -C sub worktree add ../m', 'tu-mx2');
-  assert.equal(fs.existsSync(mutex), false);
+  const dead = pre(meta, 'git -C sub worktree add ../m', 'tu-mx2');
+  assert.equal(denied(dead), true, 'dead holder is NOT auto-cleared (fail closed)');
+  assert.match(JSON.parse(dead.stdout).hookSpecificOutput.permissionDecisionReason, /rm -r '.*worktree-cap\.recover'/, 'denial names the cleanup command');
+  assert.equal(fs.existsSync(mutex), true);
+  fs.rmSync(mutex, { recursive: true });
+  authorize(sub);
+  assert.equal(denied(pre(meta, 'git -C sub worktree add ../m', 'tu-mx3')), false, 'after the operator cleanup');
+  post(meta, 'git -C sub worktree add ../m', 'tu-mx3');
 });
 
 test('three concurrent: two recoverers and a foreign-session acquirer -> exactly one holds the lock afterwards', async () => {
@@ -195,5 +200,13 @@ test('`command git worktree add` (documented form) is still supported, alone and
     assert.equal(fs.existsSync(lock(sub)), true, cmd);
     post(meta, cmd, 'tu-command');
     assert.equal(fs.existsSync(lock(sub)), false);
+  }
+});
+
+test('--git-dir operands must be literal: $VAR, ~ and globs are unsupported', () => {
+  for (const cmd of ['git --git-dir=$HOME/x worktree add ../w', 'git --git-dir ~/x worktree add ../w', 'git --git-dir=sub/.g*t worktree add ../w']) {
+    authorize(sub); authorize(meta);
+    assert.equal(denied(pre(meta, cmd, 'tu-gd')), true, cmd);
+    assert.equal(fs.existsSync(lock(sub)) || fs.existsSync(lock(meta)), false, `no lock: ${cmd}`);
   }
 });

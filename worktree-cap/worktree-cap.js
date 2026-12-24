@@ -299,19 +299,15 @@ function transcriptHasResult(file, toolUseId) {
 
 function recoverPath(common) { return path.join(common, 'worktree-cap.recover'); }
 
-/** The recovery mutex is held by a live process, or is unreadable/foreign (fail closed). A dead holder's mutex is removed. */
-function recoveryBusy(common) {
+/**
+ * Any existing recovery mutex blocks acquisition. A dead holder's mutex is NOT auto-removed (that deletion races with a new
+ * holder): the denial names the exact cleanup command for the operator.
+ */
+function recoveryBusy(common) { return fs.existsSync(recoverPath(common)); }
+
+function recoveryHint(common) {
   const mutex = recoverPath(common);
-  if (!fs.existsSync(mutex)) return false;
-  let holder = null;
-  try { holder = JSON.parse(fs.readFileSync(path.join(mutex, 'owner.json'), 'utf8')).pid; } catch { /* mid-creation */ }
-  if (Number.isInteger(holder)) {
-    try { process.kill(holder, 0); return true; } catch (error) {
-      if (error.code === 'ESRCH') { fs.rmSync(mutex, { recursive: true, force: true }); return false; }
-      return true;
-    }
-  }
-  return true;
+  return ` A lock-recovery mutex exists at ${mutex}. If no worktree-cap process is running, remove it with: rm -r '${mutex}'`;
 }
 
 /**
@@ -333,6 +329,7 @@ function clearFinishedOrphan(common, input) {
     const again = readLockOwner(common);
     if (!again || again.native_create || again.session !== owner.session || again.tool_use_id !== owner.tool_use_id) return false;
     fs.rmSync(lockPath(common), { recursive: true, force: true });
+    try { fs.unlinkSync(lockRefPath({ session_id: input.session_id, tool_use_id: owner.tool_use_id })); } catch { /* none */ }
     return true;
   } finally { fs.rmSync(mutex, { recursive: true, force: true }); }
 }
@@ -345,8 +342,13 @@ function acquireLock(common, input) {
   if (recoveryBusy(common)) return null;
   if (fs.existsSync(lockPath(common))) clearFinishedOrphan(common, input);
   const record = acquireLockOnce(common, input);
-  // A recovery may have started between the check above and our mkdir: back off (it re-reads the owner under its mutex).
-  if (record && recoveryBusy(common)) { releaseLock(common, input); return null; }
+  if (!record) return null;
+  // A recovery may have started between the check above and our mkdir; and the lock must still hold OUR record.
+  const held = readLockOwner(common);
+  if (recoveryBusy(common) || !held || held.nonce !== record.nonce) {
+    if (held && held.nonce === record.nonce) releaseLock(common, input);
+    return null;
+  }
   return record;
 }
 
@@ -359,7 +361,7 @@ function recordLockRef(common, input) {
 
 function acquireLockOnce(common, input) {
   const lock = lockPath(common);
-  const record = { created: Date.now(), session: sha(String(input.session_id || '')), tool_use_id: input.tool_use_id || null };
+  const record = { created: Date.now(), session: sha(String(input.session_id || '')), tool_use_id: input.tool_use_id || null, nonce: crypto.randomBytes(8).toString('hex') };
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let created = false;
     try {
@@ -783,7 +785,7 @@ function targetRepository(input) {
   // A `..` after a symlink resolves differently in the shell, git and path.resolve: any `..` component is unsupported.
   const dotdot = dir => dir.split('/').includes('..');
   if ([...(addition.cds || []), ...(addition.checkouts || [])].some(dir => !literal(dir) || dotdot(dir))) return { unsupported: true };
-  if (addition.gitDir && dotdot(addition.gitDir)) return { unsupported: true };
+  if (addition.gitDir && (!literal(addition.gitDir) || dotdot(addition.gitDir))) return { unsupported: true };
   let afterCd = cwd;
   for (const dir of addition.cds || []) {
     try { afterCd = fs.realpathSync.native(path.isAbsolute(dir) ? dir : `${afterCd}/${dir}`); } catch { return { unsupported: true }; }
@@ -803,7 +805,7 @@ function preflight(input, event, platform) {
   if (target.unsupported || !target.cwd) deny(event, 'Cannot safely parse the target repository options; worktree creation is denied.');
   const common = commonDir(target.cwd, target.gitDir);
   if (!common) deny(event, 'Cannot determine the target repository; worktree creation is denied.');
-  if (!acquireLock(common, input)) deny(event, 'Another worktree request is being checked for this repository, or its lock needs recovery.');
+  if (!acquireLock(common, input)) deny(event, `Another worktree request is being checked for this repository, or its lock needs recovery.${recoveryBusy(common) ? recoveryHint(common) : ''}`);
   let keepLock = false;
   try {
     const admission = worktreeAdmission(common);

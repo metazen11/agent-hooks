@@ -74,3 +74,8 @@ test('a `..` component in -C / cd operands gives no evidence (symlink differenti
   assert.strictEqual(run(os.tmpdir(), `cd ${meta}/link/.. && git ${BD} b`).allow, false);
   assert.strictEqual(run(meta, `git -C link/.. ${BD} b`).allow, false);
 });
+test('cd operands starting with - (cd -, cd -P) give no evidence', () => {
+  const work = repoWithBranch(); g(work, 'tag', 'backup/b', 'b');
+  assert.strictEqual(run(work, `cd - && git ${BD} b`).allow, false);
+  assert.strictEqual(run(work, `cd -P && git ${BD} b`).allow, false);
+});
