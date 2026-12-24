@@ -187,3 +187,13 @@ test('three concurrent: two recoverers and a foreign-session acquirer -> exactly
     post(meta, cmd, owner.tool_use_id);
   }
 });
+
+test('`command git worktree add` (documented form) is still supported, alone and after a leading cd', () => {
+  for (const cmd of ['command git -C sub worktree add ../c1', 'cd sub && command git worktree add ../c2']) {
+    authorize(sub);
+    assert.equal(denied(pre(meta, cmd, 'tu-command')), false, cmd);
+    assert.equal(fs.existsSync(lock(sub)), true, cmd);
+    post(meta, cmd, 'tu-command');
+    assert.equal(fs.existsSync(lock(sub)), false);
+  }
+});

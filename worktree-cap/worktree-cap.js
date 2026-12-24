@@ -702,6 +702,7 @@ function gitWorktreeAdds(command) {
   const LITERAL_DIR = /^[A-Za-z0-9_.\/@+,:=%-]+$/;
   const cdBefore = index => {
     const before = tokens.slice(0, index);
+    if (before[before.length - 1] === 'command') before.pop(); // `command git ...` is transparent (README-documented form)
     if (!before.length) return { dirs: [], bad: false };
     const leading = before.length === 3 && before[0] === 'cd' && before[2] === '&&' && LITERAL_DIR.test(before[1]) && !before[1].startsWith('-');
     return leading ? { dirs: [before[1]], bad: false } : { dirs: [], bad: true };
