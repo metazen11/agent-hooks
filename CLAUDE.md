@@ -12,5 +12,5 @@ claiming overlapping work. Reuse the task's assigned existing checkout by defaul
 parallel agents may share it with explicit, non-overlapping file ownership and
 coordinated handoffs. A separate worktree is an exception: it requires explicit
 owner authorization and admission by the installed `worktree-cap` guard, which
-enforces the five-total limit and checks for dirty or unlanded non-primary
-checkouts. This pointer does not override the engineering contract.
+enforces the ten-total limit and checks for stale non-primary checkouts holding
+uncommitted or unpushed work. This pointer does not override the engineering contract.

@@ -8,7 +8,14 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { contentLanded } = require('../lib/squash-landed.js');
 
-const CAP = 5;
+const CAP = 10;
+/** A checkout touched this recently is someone's live work, not sprawl. */
+const ACTIVE_MS = 2 * 60 * 60 * 1000;
+/** A PreToolUse call must answer inside its installed 10 s timeout: a host may let a timed-out hook's call through. */
+const ADMISSION_MS = 7500;
+const GIT_TIMEOUT_MS = 5000;
+let admissionDeadline = Infinity;
+const timeLeftMs = () => admissionDeadline - Date.now();
 const TOKEN_TTL_MS = 2 * 60 * 1000;
 const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'worktree-cap');
 const NATIVE_CREATE_TOOL = 'mcp__codex_app__create_worktree';
@@ -40,13 +47,15 @@ function readInput() {
 function sha(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
 
 function runGit(args, cwd) {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 5000 });
-  if (result.error || result.status !== 0) return null;
-  return result.stdout.trim();
+  const output = runGitRaw(args, cwd);
+  return output === null ? null : output.trim();
 }
 
+/** Git's stdout, or null when it failed, overflowed, or admission is out of time (callers treat null as unknown). */
 function runGitRaw(args, cwd, input = undefined) {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
+  const timeout = Math.min(GIT_TIMEOUT_MS, timeLeftMs());
+  if (timeout <= 0) return null;
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, timeout, maxBuffer: 16 * 1024 * 1024 });
   if (result.error || result.status !== 0) return null;
   return result.stdout;
 }
@@ -137,6 +146,25 @@ function patchIds(patch, cwd) {
   return output.split('\n').filter(Boolean).map(line => line.split(/\s+/, 1)[0]);
 }
 
+/**
+ * Patch ids of the trunk commits that could be this branch's squash merge: those touching exactly the same files. Reading
+ * every trunk patch instead overflowed the output buffer on a busy trunk (92 MB over 307 commits) and lost the answer.
+ */
+function trunkPatchIds(pathname, range, branchFiles) {
+  const log = runGitRaw(['-C', pathname, 'log', '--first-parent', '--no-renames', '--no-show-signature', '--name-only', '--pretty=format:%x00%H', range], pathname);
+  if (log === null) return null;
+  const ids = [];
+  for (const block of log.split('\0').filter(Boolean)) {
+    const [commit, ...files] = block.split('\n').filter(Boolean);
+    if (files.join('\n') !== branchFiles) continue;
+    const patch = runGitRaw(['-C', pathname, 'diff', '--no-ext-diff', '--binary', `${commit}^`, commit], pathname);
+    const patchId = patch === null ? null : patchIds(patch, pathname);
+    if (!patchId) return null;
+    ids.push(...patchId);
+  }
+  return ids;
+}
+
 function landedOnIntegration(pathname, target, aheadCount) {
   if (aheadCount === 0) return true;
   const cherry = runGit(['-C', pathname, 'cherry', target, 'HEAD'], pathname);
@@ -152,12 +180,12 @@ function landedOnIntegration(pathname, target, aheadCount) {
   if (!branchPatch.trim()) return false;
   const branchIds = patchIds(branchPatch, pathname);
   if (!branchIds || branchIds.length !== 1) return null;
-  const trunkPatches = runGitRaw(['-C', pathname, 'log', '--first-parent', '--no-ext-diff', '--binary', '-p', '--pretty=format:commit %H', `${base}..${target}`], pathname);
-  if (trunkPatches === null) return null;
-  const trunkIds = patchIds(trunkPatches, pathname);
-  if (trunkIds && trunkIds.includes(branchIds[0])) return true;
+  const branchFiles = runGit(['-C', pathname, 'diff', '--no-renames', '--name-only', base, 'HEAD'], pathname);
+  const trunkIds = branchFiles === null ? null : trunkPatchIds(pathname, `${base}..${target}`, branchFiles);
+  if (trunkIds === null) return null;
+  if (trunkIds.includes(branchIds[0])) return true;
   // Squash/rebase merges that patch-id cannot match: landed when every file the branch changed is identical in trunk.
-  return contentLanded(pathname, target);
+  return contentLanded(pathname, target, 'HEAD', timeLeftMs);
 }
 
 function landingGuidance(target) {
@@ -179,6 +207,62 @@ function unlandedReason(entry, target) {
 }
 
 /**
+ * NUL-separated porcelain status, or null when unreadable. Takes no optional locks: a plain `git status` may rewrite the
+ * index, and the index mtime is the activity evidence recentlyActive() reads.
+ */
+function checkoutStatus(pathname) {
+  return runGitRaw(['--no-optional-locks', '-C', pathname, 'status', '--porcelain', '--untracked-files=all', '--no-renames', '-z'], pathname);
+}
+
+/**
+ * 'held' when the checkout is deliberately parked: a .landing-hold naming a reason and a date. Anything else there is
+ * 'invalid': only a regular file counts, and it is opened without following a link or waiting on a pipe.
+ */
+function landingHold(pathname) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const buffer = Buffer.alloc(2000);
+  let fd;
+  let text;
+  try {
+    fd = fs.openSync(path.join(pathname, '.landing-hold'), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return 'invalid';
+    text = buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, buffer.length, 0));
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'none' : 'invalid';
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  const date = /\d{4}-\d{2}-\d{2}/g;
+  const reason = text.replace(date, '').replace(/#\d+/g, '');
+  return text.search(date) >= 0 && /\p{L}/u.test(reason) ? 'held' : 'invalid';
+}
+
+/** True when HEAD moved, the index was written, or an uncommitted file changed within ACTIVE_MS. A future timestamp proves nothing. */
+function recentlyActive(pathname, status) {
+  const gitDir = runGit(['-C', pathname, 'rev-parse', '--absolute-git-dir'], pathname);
+  const evidence = status.split('\0').filter(Boolean).map(row => path.join(pathname, row.slice(3)));
+  if (gitDir) evidence.push(path.join(gitDir, 'logs', 'HEAD'), path.join(gitDir, 'index'));
+  const now = Date.now();
+  return evidence.some(file => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    return stat !== undefined && stat.mtimeMs <= now + 60 * 1000 && now - stat.mtimeMs < ACTIVE_MS;
+  });
+}
+
+/** SHAs of every branch on origin right now, read from the remote and not from tracking refs. Unreadable => none. */
+function originBranchTips(common) {
+  const output = runGit(['--git-dir', common, 'ls-remote', '--heads', 'origin'], common);
+  return new Set((output || '').split('\n').filter(Boolean).map(line => line.split('\t')[0]));
+}
+
+/** True when origin holds this commit: it is a current branch tip there, or is contained in one that is fetched here. */
+function pushedToOrigin(common, head, tips) {
+  if (tips.has(head)) return true;
+  const containing = runGit(['--git-dir', common, 'for-each-ref', `--contains=${head}`, '--format=%(objectname)', 'refs/remotes/origin/'], common);
+  return (containing || '').split('\n').some(tip => tips.has(tip));
+}
+
+/**
  * The merge queue's two permanent checkouts are infrastructure, not work. Exempt ONLY by what git can prove, never by a
  * marker the checkout's owner could write: realpath is exactly <repo>/.claude/worktrees/{merge-queue,queue-runner} (so a
  * symlink to it does not qualify), HEAD is detached, HEAD is landed on the trunk, and the checkout is clean (nothing to lose).
@@ -191,11 +275,34 @@ function isExemptQueueCheckout(primary, entry, target) {
     if (real !== path.join(base, 'merge-queue') && real !== path.join(base, 'queue-runner')) return false;
   } catch { return false; }
   // Uncommitted/untracked work would be hidden from the cap; an unreadable status is NOT clean (fail closed).
-  if (runGit(['-C', entry.path, 'status', '--porcelain', '--untracked-files=all'], entry.path) !== '') return false;
+  if (checkoutStatus(entry.path) !== '') return false;
   return unlandedReason(entry, target) === null;
 }
 
+/**
+ * Why this checkout blocks a new one, or null. Only stale work that could be lost or forgotten blocks: parked, active,
+ * pushed and landed checkouts do not. Signals run cheapest first. An unreadable status blocks unless the checkout is parked.
+ */
+function blockingReason(entry, common, target, tips) {
+  const hold = landingHold(entry.path);
+  if (hold === 'held') return null;
+  const holdNote = hold === 'invalid' ? '; its .landing-hold needs a reason and a YYYY-MM-DD date' : '';
+  const status = checkoutStatus(entry.path);
+  if (status === null) return `${entry.path} (status unavailable${holdNote})`;
+  if (recentlyActive(entry.path, status)) return null;
+  const unlanded = pushedToOrigin(common, entry.head, tips()) ? null : unlandedReason(entry, target);
+  if (status) return `${entry.path} (uncommitted changes, idle over 2 hours${holdNote})${unlanded ? ` and ${unlanded}` : ''}`;
+  return unlanded && `${unlanded}${holdNote}`;
+}
+
+/** Null when a new worktree may be created; else the refusal. Bounded in time; whatever is unread by then blocks. */
 function worktreeAdmission(common) {
+  const callerDeadline = admissionDeadline;
+  admissionDeadline = Math.min(callerDeadline, Date.now() + ADMISSION_MS);
+  try { return admissionRefusal(common); } finally { admissionDeadline = callerDeadline; }
+}
+
+function admissionRefusal(common) {
   const entries = worktreeEntries(common);
   if (!entries) return 'Cannot reliably inspect linked worktrees; creation is denied.';
   const target = integrationRef(common);
@@ -205,19 +312,11 @@ function worktreeAdmission(common) {
   if (!target) return 'Cannot verify this repository’s authorized integration trunk from current origin refs and policy; inspect origin and the committed policy read-only, then retry only after they are unambiguous.';
   const nonPrimary = entries.slice(1).filter(entry => !exempt.has(entry));
   if (!nonPrimary.length) return null;
-  const unresolved = [];
-  for (const entry of nonPrimary) {
-    const status = runGit(['-C', entry.path, 'status', '--porcelain', '--untracked-files=all'], entry.path);
-    if (status === null) {
-      unresolved.push(`${entry.path} (status unavailable)`);
-      continue;
-    }
-    if (status) unresolved.push(`${entry.path} (dirty)`);
-    const reason = unlandedReason(entry, target);
-    if (reason) unresolved.push(reason);
-  }
+  let cachedTips = null;
+  const tips = () => (cachedTips ??= originBranchTips(common));
+  const unresolved = nonPrimary.map(entry => blockingReason(entry, common, target, tips)).filter(Boolean);
   return unresolved.length
-    ? `Unresolved worktrees block creation: ${unresolved.join('; ')}. Preserve and resolve dirty changes first; inspect unavailable status or origin policy read-only. Once relevant checkouts are clean and origin policy is verified, ${landingGuidance(target)} Resolve CI/review/audit/conflict blockers; remove only a verified merged, clean, inactive checkout.`
+    ? `Stale worktrees block creation: ${unresolved.join('; ')}. For each, do one of: commit and push its branch to origin (a clean, pushed checkout does not block); land it (${landingGuidance(target)}); or park it on purpose with a .landing-hold file holding a reason and a YYYY-MM-DD date. Inspect an unavailable status read-only. Never discard work to clear this; remove only a verified merged, clean, inactive checkout.`
     : null;
 }
 
@@ -430,7 +529,7 @@ function nativeCreatePreflight(input) {
     const count = entries ? entries.length : null;
     const admission = worktreeAdmission(common);
     if (admission) deny('codex', admission);
-    if (count === null || count >= CAP) deny('codex', 'Cannot verify capacity below the five-worktree cap.');
+    if (count === null || count >= CAP) deny('codex', 'Cannot verify capacity below the worktree cap.');
     if (!consumeToken(input, common, 'codex')) deny('codex', 'No unexpired owner-intent request is available for this repository and turn.');
     const owner = readLockOwner(common);
     if (!owner || !updateLockOwner(common, owner, {
@@ -741,6 +840,8 @@ function createClaudeWorktree(input) {
 
 function main() {
   const event = process.argv[2];
+  // The clock starts here, not at admission: resolving the repository runs Git too.
+  if (['codex', 'claude-pretool'].includes(event)) admissionDeadline = Date.now() + ADMISSION_MS;
   const input = readInput();
   if (event === 'codex-user-prompt') { issueToken(input, 'codex'); return; }
   if (event === 'claude-user-prompt') { issueToken(input, 'claude'); return; }
