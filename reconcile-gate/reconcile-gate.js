@@ -770,8 +770,10 @@ function prAllowlistDenial(cmd) {
         });
     }
     if (literalBad) return DIRECT('the gh subcommand must be a literal word');
-    const rawWords = cmd.replace(/[\\'"]/g, '').split(/[\s=!;&|()`{}<>$,:/]+/);
-    let involved = rawWords.includes('gh') && rawWords.includes('pr');
+    // '/' is NOT a separator: a path component named `pr` (~/w/pr/x) is not the word `pr`; only a whole token is.
+    // A path-qualified gh (/usr/bin/gh) still counts via isGh.
+    const rawWords = cmd.replace(/[\\'"]/g, '').split(/[\s=!;&|()`{}<>$,:]+/);
+    let involved = rawWords.some(isGh) && rawWords.includes('pr');
     const words = [];
     for (const w of segs) {
         w.forEach((t, i) => {

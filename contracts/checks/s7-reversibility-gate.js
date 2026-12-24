@@ -20,6 +20,9 @@
 
 'use strict';
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { execFileSync } = require('child_process');
 
 const DESTRUCTIVE_PATTERNS = [
@@ -107,8 +110,30 @@ function git(cwd, args) {
 }
 
 // §7 evidence: a backup/* or pre-* tag pointing at the commit about to be lost.
-function hasBackupTag(cwd, sha) {
-  return !!sha && git(cwd, ['tag', '--list', 'backup/*', 'pre-*', '--points-at', sha]) !== '';
+function hasBackupTag(G, sha) {
+  return !!sha && G(['tag', '--list', 'backup/*', 'pre-*', '--points-at', sha]) !== '';
+}
+
+// Leading `cd <dir> &&` and `git -C <dir>` retarget the repo the command acts on. The evidence commands are run with the
+// ORIGINAL -C operands passed through to git unchanged (git resolves them exactly as the real command will); the cd
+// operand is realpath'd. Literal operands only, and any `..` component is refused (shell, git and path code disagree
+// about `..` after a symlink): null cwd => no evidence.
+const DIR = '([\\w.\\/+@-]+)';
+const hasDotDot = (d) => d.split('/').includes('..');
+function retarget(command, cwd) {
+  let c = command; let dir = cwd; let m;
+  const cFlags = [];
+  while ((m = new RegExp(`^cd\\s+${DIR}\\s*&&\\s*`).exec(c))) {
+    if (cFlags.length || dir === null || hasDotDot(m[1]) || m[1].startsWith('-')) return { command: c, cwd: null, cFlags };
+    try { dir = fs.realpathSync.native(path.isAbsolute(m[1]) ? m[1] : `${dir}/${m[1]}`); } catch { return { command: c, cwd: null, cFlags }; }
+    c = c.slice(m[0].length);
+  }
+  while ((m = new RegExp(`^git\\s+-C\\s+${DIR}\\s+`).exec(c))) {
+    if (hasDotDot(m[1])) return { command: c, cwd: null, cFlags };
+    cFlags.push('-C', m[1]);
+    c = `git ${c.slice(m[0].length)}`;
+  }
+  return { command: c, cwd: dir, cFlags };
 }
 
 // Fail closed: every unparseable or ambiguous shape returns false.
@@ -124,7 +149,7 @@ const PUSH_FLAGS_OK = /^(?:--force-with-lease(?:=\S*)?|-u|--set-upstream|-q|--qu
 
 // toks: tokens after `git push`. Exactly one --force-with-lease, one explicit
 // remote and one refspec; the lease (if it names a ref/sha) must be for that branch.
-function pushBacked(toks, cwd) {
+function pushBacked(toks, G) {
   if (!toks.filter((t) => t.startsWith('-')).every((t) => PUSH_FLAGS_OK.test(t))) return false;
   const leases = toks.filter((t) => t.startsWith('--force-with-lease'));
   if (leases.length !== 1) return false;
@@ -138,28 +163,30 @@ function pushBacked(toks, cwd) {
   if (leases[0] !== '--force-with-lease' && !m) return false;
   if (m && m[1].replace(/^refs\/heads\//, '') !== branch) return false;
   const sha = m && m[2]
-    ? git(cwd, ['rev-parse', '--verify', '-q', `${m[2]}^{commit}`])
-    : git(cwd, ['rev-parse', '--verify', '-q', `refs/remotes/${remote}/${branch}`]);
-  return hasBackupTag(cwd, sha);
+    ? G(['rev-parse', '--verify', '-q', `${m[2]}^{commit}`])
+    : G(['rev-parse', '--verify', '-q', `refs/remotes/${remote}/${branch}`]);
+  return hasBackupTag(G, sha);
 }
 
 // `raw` is the un-normalized command: newlines are command separators, so a
 // multi-line command is never a single invocation.
-function backed(id, raw, cwd) {
-  const command = raw.trim();
+function backed(id, raw, startCwd) {
+  if (!startCwd) return false;
+  const { command, cwd, cFlags } = retarget(raw.trim(), startCwd);
+  const G = (args) => git(cwd, [...cFlags, ...args]);
   if (!cwd || /[\r\n]/.test(command) || NOT_SINGLE.test(command)) return false;
   const [git_, verb, ...rest] = command.split(/\s+/);
   if (git_ !== 'git' || verb !== GIT_REWRITE_VERB[id]) return false;
-  if (verb === 'push') return pushBacked(rest, cwd);
+  if (verb === 'push') return pushBacked(rest, G);
   if (verb === 'reset' && rest.includes('--hard')) {
     // A tag keeps commits, not uncommitted work, so the worktree must be clean.
-    return git(cwd, ['status', '--porcelain']) === ''
-      && hasBackupTag(cwd, git(cwd, ['rev-parse', 'HEAD']));
+    return G(['status', '--porcelain']) === ''
+      && hasBackupTag(G, G(['rev-parse', 'HEAD']));
   }
   if (verb === 'branch' && rest[0] === '-D') {
     const names = rest.slice(1);
     return names.length > 0 && names.every((n) => !n.startsWith('-')
-      && hasBackupTag(cwd, git(cwd, ['rev-parse', '--verify', '-q', `refs/heads/${n}`])));
+      && hasBackupTag(G, G(['rev-parse', '--verify', '-q', `refs/heads/${n}`])));
   }
   return false;
 }

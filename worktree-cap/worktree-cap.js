@@ -275,20 +275,99 @@ function consumeToken(input, common, platform) {
   const file = tokenPath(input, common, platform);
   if (!file) return false;
   ensureStateDir();
-  let token;
-  try { token = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
-  if (!token || token.common_hash !== sha(common) || token.used || !Number.isFinite(token.expires) || token.expires < Date.now()) return false;
-  if (platform === 'codex' && token.turn_id !== input.turn_id) return false;
-  token.used = true;
-  try { atomicJson(file, token); return true; } catch { return false; }
+  // Atomic: only one concurrent consumer can rename the token away; a token that fails validation is put back.
+  const aside = `${file}.used-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try { fs.renameSync(file, aside); } catch { return false; }
+  let token = null;
+  try { token = JSON.parse(fs.readFileSync(aside, 'utf8')); } catch { /* malformed: discard below */ }
+  const valid = token && token.common_hash === sha(common) && !token.used && Number.isFinite(token.expires) && token.expires >= Date.now()
+    && !(platform === 'codex' && token.turn_id !== input.turn_id);
+  if (valid || !token) { try { fs.unlinkSync(aside); } catch { /* best effort */ } return !!valid; }
+  try { fs.renameSync(aside, file); } catch { try { fs.unlinkSync(aside); } catch { /* best effort */ } }
+  return false;
 }
 
 function lockPath(common) { return path.join(common, 'worktree-cap.lock'); }
 function lockOwnerFile(lock) { return path.join(lock, 'owner.json'); }
 
+function transcriptHasResult(file, toolUseId) {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || !toolUseId) return false;
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
+  // Match a real tool_result block's tool_use_id field, never a substring of some other tool's output.
+  return text.split('\n').some(line => {
+    if (!line.includes(toolUseId)) return false;
+    let record; try { record = JSON.parse(line); } catch { return false; }
+    const content = record && record.message && record.message.content;
+    return Array.isArray(content) && content.some(block => block && block.type === 'tool_result' && block.tool_use_id === toolUseId);
+  });
+}
+
+function recoverPath(common) { return path.join(common, 'worktree-cap.recover'); }
+
+/**
+ * Any existing recovery mutex blocks acquisition. A dead holder's mutex is NOT auto-removed (that deletion races with a new
+ * holder): the denial names the exact cleanup command for the operator.
+ */
+function recoveryBusy(common) { return fs.existsSync(recoverPath(common)); }
+
+function recoveryHint(common) {
+  const mutex = recoverPath(common);
+  return ` A lock-recovery mutex exists at ${mutex}. If no worktree-cap process is running, remove it with: rm -r '${mutex.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * A lock whose owning tool_use already has a tool_result in the SAME session's transcript is finished: the command ran
+ * (PostToolUse should have released it) or was denied by another hook (PostToolUse never fires). Deterministic, no age.
+ * Takeover is serialized by an exclusive recovery mutex that acquireLock also honours; the lock is never moved, and is
+ * removed only after re-reading owner.json under the mutex and proving it is still the expected finished owner.
+ */
+function clearFinishedOrphan(common, input) {
+  const owner = readLockOwner(common);
+  // A native create keeps its reservation past the first tool_result (async operation): only its terminal status releases it.
+  if (!owner || owner.native_create || !owner.tool_use_id || owner.tool_use_id === (input.tool_use_id || null)) return false;
+  if (owner.session !== sha(String(input.session_id || ''))) return false;
+  if (!transcriptHasResult(input.transcript_path, owner.tool_use_id)) return false;
+  const mutex = recoverPath(common);
+  try { fs.mkdirSync(mutex, { mode: 0o700 }); } catch { return false; }
+  try {
+    fs.writeFileSync(path.join(mutex, 'owner.json'), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+    const again = readLockOwner(common);
+    if (!again || again.native_create || again.session !== owner.session || again.tool_use_id !== owner.tool_use_id) return false;
+    fs.rmSync(lockPath(common), { recursive: true, force: true });
+    try { fs.unlinkSync(lockRefPath({ session_id: input.session_id, tool_use_id: owner.tool_use_id })); } catch { /* none */ }
+    return true;
+  } finally { fs.rmSync(mutex, { recursive: true, force: true }); }
+}
+
+function lockRefPath(input) {
+  return path.join(STATE_DIR, `lockref-${sha(`${input.session_id}\0${input.tool_use_id}`)}.json`);
+}
+
 function acquireLock(common, input) {
+  if (recoveryBusy(common)) return null;
+  if (fs.existsSync(lockPath(common))) clearFinishedOrphan(common, input);
+  const record = acquireLockOnce(common, input);
+  if (!record) return null;
+  // A recovery may have started between the check above and our mkdir; and the lock must still hold OUR record.
+  const held = readLockOwner(common);
+  if (recoveryBusy(common) || !held || held.nonce !== record.nonce) {
+    if (held && held.nonce === record.nonce) releaseLock(common, input);
+    return null;
+  }
+  return record;
+}
+
+// Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
+// Written only where the generic PostToolUse release applies (a held direct-add lock), and removed with it.
+function recordLockRef(common, input) {
+  if (!input.tool_use_id) return false;
+  try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); return true; } catch { return false; }
+}
+
+function acquireLockOnce(common, input) {
   const lock = lockPath(common);
-  const record = { created: Date.now(), session: sha(String(input.session_id || '')), tool_use_id: input.tool_use_id || null };
+  const record = { created: Date.now(), session: sha(String(input.session_id || '')), tool_use_id: input.tool_use_id || null, nonce: crypto.randomBytes(8).toString('hex') };
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let created = false;
     try {
@@ -625,6 +704,17 @@ function gitWorktreeAdds(command) {
       (invocation.includes('env') && invocation.some(token => /^(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=/.test(token)));
   };
   const additions = [];
+  // Prefix rule (fail closed): the tokens before `git` must be EMPTY or exactly `cd <literal-dir> &&`. Anything else
+  // (pushd/popd, env -C/--chdir, subshells, braces, ;, ||, |, other commands, a second cd) => unsupported => denied.
+  // Quote metadata is gone after tokenizing, so a dir that the shell could expand (~ $ ` glob) is also unsupported.
+  const LITERAL_DIR = /^[A-Za-z0-9_.\/@+,:=%-]+$/;
+  const cdBefore = index => {
+    const before = tokens.slice(0, index);
+    if (before[before.length - 1] === 'command') before.pop(); // `command git ...` is transparent (README-documented form)
+    if (!before.length) return { dirs: [], bad: false };
+    const leading = before.length === 3 && before[0] === 'cd' && before[2] === '&&' && LITERAL_DIR.test(before[1]) && !before[1].startsWith('-');
+    return leading ? { dirs: [before[1]], bad: false } : { dirs: [], bad: true };
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const executable = path.basename(tokens[index]).toLowerCase();
     if (executable !== 'git' && executable !== 'git.exe') continue;
@@ -637,7 +727,8 @@ function gitWorktreeAdds(command) {
     while (cursor < tokens.length && !operators.has(tokens[cursor])) {
       const argument = tokens[cursor];
       if (argument === 'worktree' && tokens[cursor + 1] === 'add') {
-        additions.push({ checkouts, gitDir, unsupported: environmentTarget || (hasCheckoutOption && hasGitDirOption) });
+        const cd = cdBefore(index);
+        additions.push({ cds: cd.dirs, checkouts, gitDir, unsupported: cd.bad || environmentTarget || (hasCheckoutOption && hasGitDirOption) });
         break;
       }
       if (argument === '-C' || argument === '--git-dir') {
@@ -694,7 +785,21 @@ function targetRepository(input) {
   const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : null;
   if (!addition) return { cwd, gitDir: null };
   if (addition.unsupported || !cwd) return { unsupported: true };
-  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => path.resolve(current, checkout), cwd);
+  // cd target: physical path via the filesystem (failure => unsupported). -C hops: physical when the dir exists, else
+  // lexical (git itself will fail on a missing dir). Literal dirs only: ~ $ ` glob could expand differently in the shell.
+  const literal = dir => /^[A-Za-z0-9_.\/@+,:=%-]+$/.test(dir);
+  // A `..` after a symlink resolves differently in the shell, git and path.resolve: any `..` component is unsupported.
+  const dotdot = dir => dir.split('/').includes('..');
+  if ([...(addition.cds || []), ...(addition.checkouts || [])].some(dir => !literal(dir) || dotdot(dir))) return { unsupported: true };
+  if (addition.gitDir && (!literal(addition.gitDir) || dotdot(addition.gitDir))) return { unsupported: true };
+  let afterCd = cwd;
+  for (const dir of addition.cds || []) {
+    try { afterCd = fs.realpathSync.native(path.isAbsolute(dir) ? dir : `${afterCd}/${dir}`); } catch { return { unsupported: true }; }
+  }
+  const selectedCwd = (addition.checkouts || []).reduce((current, checkout) => {
+    const raw = path.isAbsolute(checkout) ? checkout : `${current}/${checkout}`;
+    try { return fs.realpathSync.native(raw); } catch { return path.resolve(raw); }
+  }, afterCd);
   const gitDir = addition.gitDir ? path.resolve(selectedCwd, addition.gitDir) : null;
   return { cwd: selectedCwd, gitDir };
 }
@@ -706,12 +811,14 @@ function preflight(input, event, platform) {
   if (target.unsupported || !target.cwd) deny(event, 'Cannot safely parse the target repository options; worktree creation is denied.');
   const common = commonDir(target.cwd, target.gitDir);
   if (!common) deny(event, 'Cannot determine the target repository; worktree creation is denied.');
-  if (!acquireLock(common, input)) deny(event, 'Another worktree request is being checked for this repository, or its lock needs recovery.');
+  if (!acquireLock(common, input)) deny(event, `Another worktree request is being checked for this repository, or its lock needs recovery.${recoveryBusy(common) ? recoveryHint(common) : ''}`);
   let keepLock = false;
   try {
     const admission = worktreeAdmission(common);
     if (admission) deny(event, admission);
     if (!consumeToken(input, common, platform)) deny(event, 'No unexpired owner-intent request is available for this repository and turn.');
+    // No durable lock reference => PostToolUse could release the wrong repo after a `cd`: fail closed, lock released below.
+    if (!recordLockRef(common, input)) deny(event, 'Cannot persist the worktree lock reference (state directory unwritable); worktree creation is denied. Fix: check XDG_STATE_HOME permissions and free space.');
     keepLock = true;
   } finally {
     if (!keepLock) releaseLock(common, input);
@@ -749,8 +856,14 @@ function main() {
   if (event === 'post-tool' || event === 'claude-post-tool') {
     if (toolName(input) === NATIVE_CREATE_TOOL) { nativeCreatePost(input); return; }
     if (toolName(input) === NATIVE_STATUS_TOOL) { nativeStatusPost(input); return; }
-    const target = targetRepository(input);
-    const common = target.unsupported ? null : commonDir(target.cwd, target.gitDir);
+    let common = null;
+    if (input.tool_use_id) {
+      try { common = JSON.parse(fs.readFileSync(lockRefPath(input), 'utf8')).common; fs.unlinkSync(lockRefPath(input)); } catch { common = null; }
+    }
+    if (!common) {
+      const target = targetRepository(input);
+      common = target.unsupported ? null : commonDir(target.cwd, target.gitDir);
+    }
     if (common) releaseLock(common, input);
     return;
   }
