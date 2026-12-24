@@ -23,8 +23,9 @@ work. A checkout does not block when any of these is true:
 1. It is clean and its commits are on the verified policy trunk.
 2. It is clean and its HEAD is contained in a branch that `ls-remote` shows on
    origin now. A tracking ref alone is not proof.
-3. It has a `.landing-hold` file with a reason and a `YYYY-MM-DD` date. A hold
-   missing either is ignored and named in the refusal.
+3. It has a `.landing-hold` file with a reason and a `YYYY-MM-DD` date in its
+   first 2000 bytes. A hold missing either, or one that is not a regular file
+   (a symlink, pipe or directory), is ignored and named in the refusal.
 4. It was active in the last 2 hours: the newest of its HEAD reflog, its index
    and its uncommitted files. The hook reads status with
    `--no-optional-locks`, so its own check never counts as activity. Future
@@ -33,7 +34,7 @@ work. A checkout does not block when any of these is true:
 Every checkout still counts toward the limit. An unreadable status blocks
 unless the checkout is held. The refusal names each blocking path, why it
 blocks, and how to clear it. The hook stops running Git after 7.5 seconds and
-refuses, because a hook that hits the host's 10-second timeout does not block.
+refuses, because a host may let the call through when a hook hits its 10-second timeout.
 
 Known limits: another tool that rewrites the index (an editor's background
 `git status`) can keep an idle checkout looking active, and dirty work under 2

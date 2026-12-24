@@ -11,10 +11,11 @@ const { contentLanded } = require('../lib/squash-landed.js');
 const CAP = 10;
 /** A checkout touched this recently is someone's live work, not sprawl. */
 const ACTIVE_MS = 2 * 60 * 60 * 1000;
-/** A PreToolUse call must answer inside its installed 10 s timeout: a hook that times out does not block. */
+/** A PreToolUse call must answer inside its installed 10 s timeout: a host may let a timed-out hook's call through. */
 const ADMISSION_MS = 7500;
 const GIT_TIMEOUT_MS = 5000;
 let admissionDeadline = Infinity;
+const timeLeftMs = () => admissionDeadline - Date.now();
 const TOKEN_TTL_MS = 2 * 60 * 1000;
 const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'worktree-cap');
 const NATIVE_CREATE_TOOL = 'mcp__codex_app__create_worktree';
@@ -52,7 +53,7 @@ function runGit(args, cwd) {
 
 /** Git's stdout, or null when it failed, overflowed, or admission is out of time (callers treat null as unknown). */
 function runGitRaw(args, cwd, input = undefined) {
-  const timeout = Math.min(GIT_TIMEOUT_MS, admissionDeadline - Date.now());
+  const timeout = Math.min(GIT_TIMEOUT_MS, timeLeftMs());
   if (timeout <= 0) return null;
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, timeout, maxBuffer: 16 * 1024 * 1024 });
   if (result.error || result.status !== 0) return null;
@@ -184,7 +185,7 @@ function landedOnIntegration(pathname, target, aheadCount) {
   if (trunkIds === null) return null;
   if (trunkIds.includes(branchIds[0])) return true;
   // Squash/rebase merges that patch-id cannot match: landed when every file the branch changed is identical in trunk.
-  return contentLanded(pathname, target);
+  return contentLanded(pathname, target, 'HEAD', timeLeftMs);
 }
 
 function landingGuidance(target) {
@@ -213,11 +214,24 @@ function checkoutStatus(pathname) {
   return runGitRaw(['--no-optional-locks', '-C', pathname, 'status', '--porcelain', '--untracked-files=all', '--no-renames', '-z'], pathname);
 }
 
-/** 'held' when the checkout is deliberately parked: a .landing-hold naming a reason and a date. A file without both is 'invalid'. */
+/**
+ * 'held' when the checkout is deliberately parked: a .landing-hold naming a reason and a date. Anything else there is
+ * 'invalid': only a regular file counts, and it is opened without following a link or waiting on a pipe.
+ */
 function landingHold(pathname) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const buffer = Buffer.alloc(2000);
+  let fd;
   let text;
-  try { text = fs.readFileSync(path.join(pathname, '.landing-hold'), 'utf8').slice(0, 2000); }
-  catch (error) { return error.code === 'ENOENT' ? 'none' : 'invalid'; }
+  try {
+    fd = fs.openSync(path.join(pathname, '.landing-hold'), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return 'invalid';
+    text = buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, buffer.length, 0));
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'none' : 'invalid';
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
   const date = /\d{4}-\d{2}-\d{2}/g;
   const reason = text.replace(date, '').replace(/#\d+/g, '');
   return text.search(date) >= 0 && /\p{L}/u.test(reason) ? 'held' : 'invalid';

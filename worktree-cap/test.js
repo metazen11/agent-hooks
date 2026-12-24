@@ -494,6 +494,30 @@ try {
   fs.writeFileSync(hold, 'local stack rules, deliberately unpushed 2026-12-24\n');
   setAge(cDir, 3, ['c.txt', '.landing-hold']);
   assert.equal(admit(), '', 'a valid .landing-hold parks a dirty checkout');
+  // The hold is read from a checkout anyone may write: only a small regular file counts, and nothing there can hang the hook.
+  const admitInChild = (extraEnv = {}) => {
+    const started = Date.now();
+    const child = spawnSync(process.execPath, ['-e', `process.stdout.write(require(${JSON.stringify(hook)}).worktreeAdmission(${JSON.stringify(qcommon)}) || '')`],
+      { encoding: 'utf8', timeout: 20000, env: { ...process.env, ...extraEnv } });
+    return { reason: child.stdout, ms: Date.now() - started };
+  };
+  const validHold = path.join(qroot, 'valid-hold');
+  fs.writeFileSync(validHold, 'a real reason 2026-12-24\n');
+  const oldTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  for (const [name, make] of [
+    ['fifo', () => assert.equal(spawnSync('mkfifo', [hold]).status, 0)],
+    ['symlink', () => fs.symlinkSync(validHold, hold)],
+    ['directory', () => { fs.mkdirSync(hold); fs.copyFileSync(validHold, path.join(hold, 'x')); fs.utimesSync(path.join(hold, 'x'), oldTime, oldTime); }],
+    ['late date', () => fs.writeFileSync(hold, `${'x'.repeat(2000)} 2026-12-24`)],
+  ]) {
+    fs.rmSync(hold, { recursive: true, force: true });
+    make();
+    fs.lutimesSync(hold, oldTime, oldTime);
+    setAge(cDir, 3, ['c.txt']);
+    assert.match(admitInChild().reason, /\.landing-hold needs a reason/, `a ${name} hold is invalid and does not hang the hook`);
+  }
+  fs.rmSync(hold, { recursive: true, force: true });
+  fs.writeFileSync(hold, 'local stack rules, deliberately unpushed 2026-12-24\n');
   const cIndex = path.join(realGit(['rev-parse', '--absolute-git-dir'], cDir), 'index');
   const goodIndex = fs.readFileSync(cIndex);
   fs.writeFileSync(cIndex, 'corrupt');
@@ -536,6 +560,12 @@ try {
   gitT(['commit', '-m', 'big'], qprimary);
   realGit(['push', 'origin', 'main'], qprimary);
   assert.match(admit(), /1 commit\(s\) not verified on/, 'a large trunk history is still readable');
+  const slowBin = path.join(qroot, 'slow-bin');
+  fs.mkdirSync(slowBin);
+  fs.writeFileSync(path.join(slowBin, 'git'), `#!/bin/sh\ncase "$*" in *"--name-only --no-renames -z"*) sleep 6 ;; esac\nPATH='${process.env.PATH}' exec git "$@"\n`, { mode: 0o755 });
+  const slowContent = admitInChild({ PATH: `${slowBin}:${process.env.PATH}` });
+  assert.match(slowContent.reason, /landing status unavailable/, 'the content check running out of time leaves the checkout blocking');
+  assert(slowContent.ms < 9500, `the content check shares the admission time limit (took ${slowContent.ms} ms)`);
   fs.writeFileSync(path.join(qprimary, 'c.txt'), 'draft\n');
   realGit(['add', 'c.txt'], qprimary);
   gitT(['commit', '-m', 'squash of c'], qprimary);
@@ -605,7 +635,7 @@ try {
     assert.match(output(rejected).hookSpecificOutput.permissionDecisionReason, new RegExp(`${count}/10`));
   }
 
-  // The installed PreToolUse timeout is 10 seconds and a timed-out hook does not block, so admission must refuse first.
+  // The installed PreToolUse timeout is 10 seconds and a host may let a timed-out hook's call through, so admission must refuse first.
   authorize('slow-session');
   const slowStart = Date.now();
   const slow = preflight('slow-session', turn, {}, { WORKTREE_TEST_MODE: 'slow-status', WORKTREE_TEST_COUNT: '9' });
