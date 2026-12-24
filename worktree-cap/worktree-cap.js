@@ -299,11 +299,21 @@ function transcriptHasResult(file, toolUseId) {
  */
 function clearFinishedOrphan(common, input) {
   const owner = readLockOwner(common);
-  if (!owner || !owner.tool_use_id || owner.tool_use_id === (input.tool_use_id || null)) return false;
+  // A native create keeps its reservation past the first tool_result (async operation): only its terminal status releases it.
+  if (!owner || owner.native_create || !owner.tool_use_id || owner.tool_use_id === (input.tool_use_id || null)) return false;
   if (owner.session !== sha(String(input.session_id || ''))) return false;
   if (!transcriptHasResult(input.transcript_path, owner.tool_use_id)) return false;
-  fs.rmSync(lockPath(common), { recursive: true, force: true });
-  return true;
+  // Atomic takeover: move the lock aside, re-verify the owner INSIDE the moved dir, delete only if still the finished one.
+  const aside = `${lockPath(common)}.recover-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try { fs.renameSync(lockPath(common), aside); } catch { return false; }
+  let moved = null;
+  try { moved = JSON.parse(fs.readFileSync(lockOwnerFile(aside), 'utf8')); } catch { /* unreadable: put it back */ }
+  if (moved && moved.session === owner.session && moved.tool_use_id === owner.tool_use_id && !moved.native_create) {
+    fs.rmSync(aside, { recursive: true, force: true });
+    return true;
+  }
+  try { fs.renameSync(aside, lockPath(common)); } catch { /* a new lock won the slot: leave the displaced dir aside, deny stays fail-closed */ }
+  return false;
 }
 
 function lockRefPath(input) {
@@ -312,12 +322,14 @@ function lockRefPath(input) {
 
 function acquireLock(common, input) {
   if (fs.existsSync(lockPath(common))) clearFinishedOrphan(common, input);
-  const record = acquireLockOnce(common, input);
-  if (record && input.tool_use_id) {
-    // Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
-    try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); } catch { /* falls back to recomputation */ }
-  }
-  return record;
+  return acquireLockOnce(common, input);
+}
+
+// Release must hit the repo that was LOCKED, not one recomputed from a PostToolUse cwd that `cd` may have moved.
+// Written only where the generic PostToolUse release applies (a held direct-add lock), and removed with it.
+function recordLockRef(common, input) {
+  if (!input.tool_use_id) return;
+  try { ensureStateDir(); atomicJson(lockRefPath(input), { common }); } catch { /* falls back to recomputation */ }
 }
 
 function acquireLockOnce(common, input) {
@@ -659,15 +671,14 @@ function gitWorktreeAdds(command) {
       (invocation.includes('env') && invocation.some(token => /^(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=/.test(token)));
   };
   const additions = [];
-  // Leading `cd <dir> &&|;` segments change the directory the later git runs in.
+  // `cd <dir> &&` is followed ONLY as the very first segment. A cd anywhere else (after `;`, `||`, `|`, another
+  // command, or a second cd), pushd or popd makes the git's directory unknowable here: unsupported, denied in preflight.
+  const dirChangers = new Set(['cd', 'pushd', 'popd']);
   const cdBefore = index => {
-    const dirs = [];
-    let segStart = 0;
-    for (let i = 0; i < index; i += 1) {
-      if (operators.has(tokens[i])) { segStart = i + 1; continue; }
-      if (i === segStart && tokens[i] === 'cd' && tokens[i + 1] && !operators.has(tokens[i + 1]) && !tokens[i + 1].startsWith('-') && operators.has(tokens[i + 2] || '')) dirs.push(tokens[i + 1]);
-    }
-    return dirs;
+    const before = tokens.slice(0, index);
+    if (!before.some(token => dirChangers.has(token))) return { dirs: [], bad: false };
+    const leading = before.length === 3 && before[0] === 'cd' && before[2] === '&&' && !operators.has(before[1]) && !before[1].startsWith('-');
+    return leading ? { dirs: [before[1]], bad: false } : { dirs: [], bad: true };
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const executable = path.basename(tokens[index]).toLowerCase();
@@ -681,7 +692,8 @@ function gitWorktreeAdds(command) {
     while (cursor < tokens.length && !operators.has(tokens[cursor])) {
       const argument = tokens[cursor];
       if (argument === 'worktree' && tokens[cursor + 1] === 'add') {
-        additions.push({ cds: cdBefore(index), checkouts, gitDir, unsupported: environmentTarget || (hasCheckoutOption && hasGitDirOption) });
+        const cd = cdBefore(index);
+        additions.push({ cds: cd.dirs, checkouts, gitDir, unsupported: cd.bad || environmentTarget || (hasCheckoutOption && hasGitDirOption) });
         break;
       }
       if (argument === '-C' || argument === '--git-dir') {
@@ -759,6 +771,7 @@ function preflight(input, event, platform) {
     if (admission) deny(event, admission);
     if (!consumeToken(input, common, platform)) deny(event, 'No unexpired owner-intent request is available for this repository and turn.');
     keepLock = true;
+    recordLockRef(common, input);
   } finally {
     if (!keepLock) releaseLock(common, input);
   }

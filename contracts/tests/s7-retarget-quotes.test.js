@@ -1,6 +1,5 @@
 'use strict';
 // agent-hooks#78: the §7 gate must follow `git -C <repo>` / `cd <repo> &&` for its tag lookup,
-// and must not match destructive-looking words inside quoted (inert) text.
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
@@ -40,16 +39,20 @@ test('a tag in the hook cwd repo does not back a delete in the -C repo', () => {
   g(a, 'tag', 'backup/b', 'b');
   assert.strictEqual(run(a, `git -C ${other} ${BD} b`).allow, false);
 });
-test('destructive words inside quoted echo text are not matched', () => {
+// Quote-stripping was REMOVED on purpose: it let sh -c / ssh / python -c / node -e hide the operation.
+// Matching inside echo text is a harmless false positive (reword the command); the gate stays fail-closed on the raw text.
+test('destructive text inside quotes stays denied (sh -c, ssh, python -c, node -e, echo)', () => {
   const cwd = os.tmpdir();
-  assert.strictEqual(run(cwd, `echo "then git ${BD} old; never ${RM} /"`).allow, true);
-  assert.strictEqual(run(cwd, `echo 'git ${BD} x'`).allow, true);
+  for (const c of [`sh -c 'git ${BD} x'`, `bash -c "${RM} /tmp/x"`, `ssh h '${RM} /x'`,
+    `python3 -c "import os; os.system('${RM} /x')"`, `node -e "require('child_process').execSync('git ${BD} x')"`,
+    `echo "git ${BD} x"`, `echo "$(${RM} /tmp/x)"`, 'psql -c "DROP TABLE t"']) {
+    assert.strictEqual(run(cwd, c).allow, false, c);
+  }
 });
-test('quoted text the shell would execute stays denied', () => {
-  const cwd = os.tmpdir();
-  assert.strictEqual(run(cwd, `bash -c "${RM} /tmp/x"`).allow, false);
-  assert.strictEqual(run(cwd, `sh -c 'git ${BD} x'`).allow, false);
-  assert.strictEqual(run(cwd, `echo "$(${RM} /tmp/x)"`).allow, false);
-  assert.strictEqual(run(cwd, 'psql -c "DROP TABLE t"').allow, false);
-  assert.strictEqual(run(cwd, `${RM} /tmp/x`).allow, false);
+test('chained relative retargets resolve against the evolving directory', () => {
+  const work = repoWithBranch();
+  fs.mkdirSync(path.join(work, 'sub'));
+  g(work, 'tag', 'backup/b', 'b');
+  assert.strictEqual(run(work, `cd sub && git -C .. ${BD} b`).allow, true);
+  assert.strictEqual(run(os.tmpdir(), `cd sub && git -C .. ${BD} b`).allow, false, 'no such dir from tmpdir');
 });

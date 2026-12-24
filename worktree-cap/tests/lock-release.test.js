@@ -71,4 +71,37 @@ test('orphan lock whose owner tool_use has a tool_result in the transcript is re
   authorize(sub);
   const ok = run('claude-pretool', { cwd: meta, tool_use_id: 'tu-next', transcript_path: transcript, tool_name: 'Bash', tool_input: { command: cmd } });
   assert.equal(denied(ok), false, 'finished owner cleared');
+  post(meta, cmd, 'tu-next');
+  assert.equal(fs.existsSync(lock(sub)), false, 'released');
+});
+
+test('cd is followed only as the leading `cd <dir> &&`; any other shape is denied and locks nothing', () => {
+  for (const cmd of ['cd sub ; git worktree add ../x', 'cd sub || git worktree add ../x', 'cd sub | git worktree add ../x',
+    'echo a && cd sub && git worktree add ../x', 'cd . && cd sub && git worktree add ../x', 'pushd sub && git worktree add ../x']) {
+    authorize(sub); authorize(meta);
+    const r = pre(meta, cmd, 'tu-shape');
+    assert.equal(denied(r), true, cmd);
+    assert.equal(fs.existsSync(lock(sub)) || fs.existsSync(lock(meta)), false, `no lock: ${cmd}`);
+  }
+});
+
+test('two concurrent recoveries of one finished orphan: exactly one proceeds, no stray recovery dirs', async () => {
+  const cmd = 'git -C sub worktree add ../z';
+  authorize(sub);
+  assert.equal(denied(pre(meta, cmd, 'tu-race-owner')), false);
+  const transcript = path.join(tmp, 'race.jsonl');
+  fs.writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-race-owner"}]}}\n');
+  authorize(sub);
+  const spawnPre = id => new Promise(resolve => {
+    const c = require('node:child_process').spawn(process.execPath, [hook, 'claude-pretool'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = ''; c.stdout.on('data', d => { out += d; });
+    c.on('close', () => resolve(out));
+    c.stdin.end(JSON.stringify({ session_id: SESS, cwd: meta, tool_use_id: id, transcript_path: transcript, tool_name: 'Bash', tool_input: { command: cmd } }));
+  });
+  const outs = await Promise.all([spawnPre('tu-race-a'), spawnPre('tu-race-b')]);
+  const allowed = outs.filter(o => !o.includes('"deny"'));
+  assert.equal(allowed.length, 1, `exactly one wins: ${outs.join(' | ')}`);
+  const owner = JSON.parse(fs.readFileSync(path.join(lock(sub), 'owner.json'), 'utf8'));
+  assert.match(owner.tool_use_id, /^tu-race-[ab]$/);
+  assert.deepEqual(fs.readdirSync(path.join(sub, '.git')).filter(n => n.includes('worktree-cap.lock.')), []);
 });

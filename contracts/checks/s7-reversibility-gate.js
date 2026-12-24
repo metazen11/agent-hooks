@@ -117,10 +117,10 @@ function hasBackupTag(cwd, sha) {
 // (plain literal paths only) so the tag lookup reads the repo that is actually rewritten.
 const DIR = '([\\w.\\/~+@-]+)';
 function retarget(command, cwd) {
-  const expand = (d) => path.resolve(cwd, d === '~' || d.startsWith('~/') ? path.join(os.homedir(), d.slice(1)) : d);
+  const step = (from, d) => path.resolve(from, d === '~' || d.startsWith('~/') ? path.join(os.homedir(), d.slice(1)) : d);
   let c = command; let dir = cwd; let m;
-  while ((m = new RegExp(`^cd\\s+${DIR}\\s*&&\\s*`).exec(c))) { dir = path.resolve(dir, expand(m[1])); c = c.slice(m[0].length); }
-  while ((m = new RegExp(`^git\\s+-C\\s+${DIR}\\s+`).exec(c))) { dir = path.resolve(dir, expand(m[1])); c = `git ${c.slice(m[0].length)}`; }
+  while ((m = new RegExp(`^cd\\s+${DIR}\\s*&&\\s*`).exec(c))) { dir = step(dir, m[1]); c = c.slice(m[0].length); }
+  while ((m = new RegExp(`^git\\s+-C\\s+${DIR}\\s+`).exec(c))) { dir = step(dir, m[1]); c = `git ${c.slice(m[0].length)}`; }
   return { command: c, cwd: dir };
 }
 
@@ -178,24 +178,14 @@ function backed(id, raw, startCwd) {
   return false;
 }
 
-// Text inside quotes is inert unless the shell will run it: `bash -c "..."`, `eval`, `$(...)`/backticks.
-// Only file/git patterns are matched on the stripped form; SQL patterns legitimately live inside quotes.
-const SHELL_EXEC = /\b(?:(?:ba|z|da|k)?sh|eval|xargs|source)\b|`|\$\(/;
-const QUOTE_BLIND = new Set(['rm-rf', 'git-reset-hard', 'git-push-force', 'git-branch-delete-force', 'git-checkout-discard', 'git-clean-force']);
-function stripQuoted(command) {
-  if (SHELL_EXEC.test(command)) return command;
-  return command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');
-}
-
 function checkBash(toolInput, cwd) {
   const raw = toolInput && toolInput.command;
   if (typeof raw !== 'string') return { allow: true };
 
   const command = normalizeCommand(raw);
 
-  const unquoted = stripQuoted(command);
   for (const pattern of DESTRUCTIVE_PATTERNS) {
-    if (pattern.re.test(QUOTE_BLIND.has(pattern.id) ? unquoted : command)) {
+    if (pattern.re.test(command)) {
       if (GIT_REWRITE_VERB[pattern.id] && backed(pattern.id, raw, cwd)) {
         continue;
       }
