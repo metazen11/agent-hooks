@@ -13,7 +13,7 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-cap-test-'));
 const fakeBin = path.join(temp, 'bin');
 const state = path.join(temp, 'state');
 fs.mkdirSync(fakeBin);
-for (let i = 0; i < 8; i += 1) fs.mkdirSync(path.join(temp, `wt-${i}`));
+for (let i = 0; i < 12; i += 1) fs.mkdirSync(path.join(temp, `wt-${i}`));
 const fakeGit = path.join(fakeBin, 'git');
 fs.writeFileSync(fakeGit, `#!/bin/sh
 case "$*" in
@@ -38,6 +38,7 @@ case "$*" in
     elif [ "$WORKTREE_TEST_POLICY" = malformed ]; then printf '{broken\\n';
     else exit 1; fi ;;
   *"status --porcelain --untracked-files=all"*)
+    if [ "$WORKTREE_TEST_MODE" = slow-status ]; then sleep 2; fi
     case "$*" in *"-C $WORKTREE_TEST_DIRTY_PATH status"*) printf '?? untracked.txt\\n';; esac ;;
   *"rev-list --count --merges refs/remotes/origin/dev..HEAD"*)
     case "$*" in *"-C $WORKTREE_TEST_MERGE_PATH rev-list"*) printf '1\\n';; *) printf '0\\n';; esac ;;
@@ -186,8 +187,8 @@ try {
       `${instructionFile} defaults to assigned-checkout reuse`);
     assert.match(agentInstructions, /separate worktree is\s+an exception/i,
       `${instructionFile} makes separate worktrees exceptional`);
-    assert.match(agentInstructions, /installed `worktree-cap` guard[^.]*five-total limit/i,
-      `${instructionFile} binds worktree exceptions to the five-tree guard`);
+    assert.match(agentInstructions, /installed `worktree-cap` guard[^.]*ten-total limit/i,
+      `${instructionFile} binds worktree exceptions to the ten-tree guard`);
     assert.doesNotMatch(agentInstructions, /use\s+one\s+isolated\s+worktree\s+per\s+overlapping\s+task/i,
       `${instructionFile} must not restore worktree creation as the default`);
   }
@@ -232,7 +233,7 @@ try {
   const dirtyPath = path.join(temp, 'wt-1');
   const dirtyChild = preflight('dirty-child-session', turn, {}, { WORKTREE_TEST_DIRTY_PATH: dirtyPath });
   assert.equal(denial(dirtyChild), true, 'dirty non-primary worktree blocks a new checkout');
-  assert.ok(output(dirtyChild).hookSpecificOutput.permissionDecisionReason.includes(`${dirtyPath} (dirty)`));
+  assert.ok(output(dirtyChild).hookSpecificOutput.permissionDecisionReason.includes(`${dirtyPath} (uncommitted changes`));
 
   authorize('unlanded-child-session');
   const unlandedChild = preflight('unlanded-child-session', turn, {}, { WORKTREE_TEST_AHEAD_PATH: path.join(temp, 'wt-2') });
@@ -304,6 +305,12 @@ try {
     assert.equal(result.status, 0, `git ${args.join(' ')} failed: ${result.stderr}`);
     return result.stdout.trim();
   }
+  // Backdate every activity signal the guard reads, so the checkout counts as idle.
+  function setAge(dir, hours, files = []) {
+    const at = new Date(Date.now() - hours * 60 * 60 * 1000);
+    const gitDir = realGit(['rev-parse', '--absolute-git-dir'], dir);
+    for (const file of [path.join(gitDir, 'logs', 'HEAD'), path.join(gitDir, 'index'), ...files.map(f => path.join(dir, f))]) fs.utimesSync(file, at, at);
+  }
   realGit(['init', '--bare', '--initial-branch=main', bare]);
   realGit(['init', '--initial-branch=main', primary]);
   realGit(['config', 'user.name', 'Worktree Test'], primary);
@@ -352,6 +359,7 @@ try {
   realGit(['add', 'other-side.txt'], sideBranch);
   realGit(['commit', '-m', 'other side'], sideBranch);
   realGit(['merge', '--no-ff', '--no-edit', 'merge-side'], mergeFeature);
+  setAge(mergeFeature, 3);
   const actualAdmission = worktreeAdmission(actualCommon);
   assert.match(actualAdmission || '', /merge-feature .*not verified/,
     'clean squash-merged feature is accepted but merge-only unlanded checkout still blocks');
@@ -380,10 +388,12 @@ try {
   const addDetached = n => realGit(['worktree', 'add', '--detach', path.join(wtDir, n), 'origin/main'], qprimary);
   const dropWt = n => realGit(['worktree', 'remove', '--force', path.join(wtDir, n)], qprimary);
   assert.equal(worktreeAdmission(qcommon), null, 'four clean landed checkouts are admitted');
+  const fillers = ['fill-1', 'fill-2', 'fill-3', 'fill-4', 'fill-5'];
+  fillers.forEach(addDetached);
   addDetached('merge-queue');
   addDetached('queue-runner');
-  assert.equal(worktreeAdmission(qcommon), null, 'landed detached checkouts at the exact queue paths are not counted (6 entries, 4 counted)');
-  const capDenied = /Worktree cap reached \(5\/5\)/;
+  assert.equal(worktreeAdmission(qcommon), null, 'landed detached checkouts at the exact queue paths are not counted (11 entries, 9 counted)');
+  const capDenied = /Worktree cap reached \(10\/10\)/;
   fs.writeFileSync(path.join(wtDir, 'merge-queue', 'dirty.txt'), 'uncommitted\n');
   assert.match(worktreeAdmission(qcommon) || '', capDenied, 'a landed detached queue checkout with untracked work is counted, not exempt');
   fs.unlinkSync(path.join(wtDir, 'merge-queue', 'dirty.txt'));
@@ -420,11 +430,13 @@ try {
   assert.match(worktreeAdmission(qcommon) || '', capDenied, 'an unlanded commit at the queue path is counted');
   dropWt('queue-runner');
   dropWt('merge-queue');
+  fillers.forEach(dropWt);
 
   // git-cherry landed signal: the same patch on trunk under a different SHA counts as landed.
   fs.writeFileSync(path.join(wtDir, 'a', 'cherry.txt'), 'picked\n');
   realGit(['add', 'cherry.txt'], path.join(wtDir, 'a'));
   realGit(['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-m', 'to cherry'], path.join(wtDir, 'a'));
+  setAge(path.join(wtDir, 'a'), 3);
   assert.match(worktreeAdmission(qcommon) || '', /not verified on refs\/remotes\/origin\/main/, 'unlanded commit blocks');
   const aSha = realGit(['rev-parse', 'HEAD'], path.join(wtDir, 'a'));
   realGit(['cherry-pick', aSha], qprimary);
@@ -440,6 +452,7 @@ try {
   fs.writeFileSync(path.join(bDir, 'f2.txt'), 'two\n');
   realGit(['add', '.'], bDir);
   gitT(['commit', '-m', 'b: both files in one commit'], bDir);
+  setAge(bDir, 3);
   assert.match(worktreeAdmission(qcommon) || '', /not verified/, 'fixture: unlanded branch b blocks');
   for (const f of ['f1.txt', 'f2.txt']) {
     fs.writeFileSync(path.join(qprimary, f), f === 'f1.txt' ? 'one\n' : 'two\n');
@@ -455,6 +468,88 @@ try {
   realGit(['fetch', 'origin'], qprimary);
   assert.match(worktreeAdmission(qcommon) || '', /not verified/, 'a changed file that differs in trunk keeps the branch unlanded (fail closed)');
   dropWt('b');
+
+  // Only stale, unprotected work blocks: active, pushed, or parked checkouts do not.
+  const cDir = path.join(wtDir, 'c');
+  const admit = () => worktreeAdmission(qcommon) || '';
+  fs.writeFileSync(path.join(cDir, 'c.txt'), 'draft\n');
+  setAge(cDir, 3);
+  assert.equal(admit(), '', 'a dirty file edited in the last 2 hours keeps the checkout active');
+  setAge(cDir, 3, ['c.txt']);
+  assert.match(admit(), /\/c \(uncommitted changes.*\.landing-hold/, 'an idle dirty checkout blocks and the message says how to resolve it');
+  setAge(cDir, 1.9, ['c.txt']);
+  assert.equal(admit(), '', 'inside the 2-hour window is active');
+  setAge(cDir, 2.1, ['c.txt']);
+  assert.match(admit(), /uncommitted changes/, 'outside the 2-hour window is stale');
+  setAge(cDir, -48, ['c.txt']);
+  assert.match(admit(), /uncommitted changes/, 'a timestamp in the future is not activity evidence');
+
+  const hold = path.join(cDir, '.landing-hold');
+  setAge(cDir, 3, ['c.txt']);
+  for (const [text, why] of [['', 'empty'], ['waiting on the operator', 'no date'], ['2026-12-24 #12', 'no reason']]) {
+    fs.writeFileSync(hold, text);
+    setAge(cDir, 3, ['c.txt', '.landing-hold']);
+    assert.match(admit(), /\.landing-hold needs a reason and a YYYY-MM-DD date/, `an invalid hold protects nothing (${why})`);
+  }
+  fs.writeFileSync(hold, 'local stack rules, deliberately unpushed 2026-12-24\n');
+  setAge(cDir, 3, ['c.txt', '.landing-hold']);
+  assert.equal(admit(), '', 'a valid .landing-hold parks a dirty checkout');
+  const cIndex = path.join(realGit(['rev-parse', '--absolute-git-dir'], cDir), 'index');
+  const goodIndex = fs.readFileSync(cIndex);
+  fs.writeFileSync(cIndex, 'corrupt');
+  assert.equal(admit(), '', 'a valid hold applies even when status is unreadable');
+  fs.unlinkSync(hold);
+  assert.match(admit(), /\/c \(status unavailable/, 'unreadable status blocks even when recently touched (fail closed)');
+  fs.writeFileSync(cIndex, goodIndex);
+
+  // The hook's own status must not refresh the index, or a stale checkout would look active forever.
+  const seedFile = path.join(cDir, 'seed.txt');
+  fs.writeFileSync(seedFile, fs.readFileSync(seedFile));
+  setAge(cDir, 3, ['c.txt']);
+  const indexBefore = fs.statSync(cIndex).mtimeMs;
+  assert.match(admit(), /uncommitted changes/);
+  assert.equal(fs.statSync(cIndex).mtimeMs, indexBefore, 'admission leaves the index mtime alone');
+
+  realGit(['add', 'c.txt'], cDir);
+  gitT(['commit', '-m', 'c work'], cDir);
+  assert.equal(admit(), '', 'a commit made just now is active');
+  setAge(cDir, 3);
+  assert.match(admit(), /not verified/, 'idle unpushed commit blocks');
+  realGit(['push', 'origin', 'HEAD:refs/heads/qf-c'], cDir);
+  assert.equal(admit(), '', 'clean checkout whose HEAD is a current origin branch cannot lose work');
+  fs.writeFileSync(path.join(cDir, 'more.txt'), 'x\n');
+  setAge(cDir, 3, ['more.txt']);
+  assert.match(admit(), /uncommitted changes/, 'pushed but dirty and idle still blocks');
+  fs.unlinkSync(path.join(cDir, 'more.txt'));
+  // Someone else advances the branch: contained once fetched.
+  const tree = realGit(['rev-parse', 'HEAD^{tree}'], cDir);
+  const next = gitT(['commit-tree', tree, '-p', 'HEAD', '-m', 'next'], cDir);
+  realGit(['push', 'origin', `${next}:refs/heads/qf-c`], cDir);
+  assert.equal(admit(), '', 'HEAD contained in an advanced origin branch counts as pushed');
+  realGit([`--git-dir=${qbare}`, 'update-ref', '-d', 'refs/heads/qf-c'], qprimary);
+  assert.match(realGit(['for-each-ref', 'refs/remotes/origin/qf-c'], qprimary), /qf-c/, 'fixture: stale tracking ref remains');
+  assert.match(admit(), /not verified/, 'a branch deleted on origin is not proof, whatever the stale tracking ref says');
+
+  // A trunk with more than 16 MiB of patches must not turn an unlanded branch into "status unavailable".
+  fs.writeFileSync(path.join(qprimary, 'big.txt'), `${'0123456789abcde\n'.repeat(1100000)}`);
+  realGit(['add', 'big.txt'], qprimary);
+  gitT(['commit', '-m', 'big'], qprimary);
+  realGit(['push', 'origin', 'main'], qprimary);
+  assert.match(admit(), /1 commit\(s\) not verified on/, 'a large trunk history is still readable');
+  fs.writeFileSync(path.join(qprimary, 'c.txt'), 'draft\n');
+  realGit(['add', 'c.txt'], qprimary);
+  gitT(['commit', '-m', 'squash of c'], qprimary);
+  fs.writeFileSync(path.join(qprimary, 'c.txt'), 'edited later\n');
+  gitT(['commit', '-am', 'later edit'], qprimary);
+  realGit(['push', 'origin', 'main'], qprimary);
+  // A second commit defeats git-cherry, so only the whole-branch patch-id can prove this one landed.
+  gitT(['commit', '--amend', '-m', 'c work, amended', '--allow-empty'], cDir);
+  fs.writeFileSync(path.join(cDir, 'c.txt'), 'draft two\n');
+  gitT(['commit', '-am', 'interim'], cDir);
+  fs.writeFileSync(path.join(cDir, 'c.txt'), 'draft\n');
+  gitT(['commit', '-am', 'back'], cDir);
+  setAge(cDir, 3);
+  assert.equal(admit(), '', 'a squash merge behind a large trunk history is still recognised');
 
   assert.equal(denial(preflight('no-owner-session')), true, 'private worktree request without owner-intent token is denied');
 
@@ -475,13 +570,13 @@ try {
   ]) {
     const sess = `git-dir-${name.replaceAll(' ', '-')}`;
     authorize(sess);
-    const result = preflight(sess, turn, { tool_input: { command } }, { WORKTREE_TEST_COUNT: '5' });
+    const result = preflight(sess, turn, { tool_input: { command } }, { WORKTREE_TEST_COUNT: '10' });
     assert.equal(denial(result), true, `explicit --git-dir form is denied at the cap (${name})`);
   }
 
   authorize('unparsed-git-options-session');
   const unparsedGitOptions = preflight('unparsed-git-options-session', turn,
-    { tool_input: { command: 'git --future-option worktree add ../new-wt' } }, { WORKTREE_TEST_COUNT: '5' });
+    { tool_input: { command: 'git --future-option worktree add ../new-wt' } }, { WORKTREE_TEST_COUNT: '10' });
   assert.equal(denial(unparsedGitOptions), true, 'unparsed Git options fail closed for worktree creation');
 
   authorize('git-dir-env-session');
@@ -499,13 +594,23 @@ try {
   assert.equal(denial(claudePre(claudeShellSession)), false, 'Claude direct shell creation is guarded');
   call('claude-post-tool', { session_id: claudeShellSession, tool_use_id: `tool-${claudeShellSession}`, cwd: temp });
 
-  for (const count of ['5', '6']) {
+  authorize('count-9-session');
+  assert.equal(denial(preflight('count-9-session', turn, {}, { WORKTREE_TEST_COUNT: '9' })), false, 'count 9 is allowed below the cap of ten');
+  post('count-9-session');
+  for (const count of ['10', '11']) {
     const sess = `count-${count}-session`;
     authorize(sess);
     const rejected = preflight(sess, turn, {}, { WORKTREE_TEST_COUNT: count });
     assert.equal(denial(rejected), true, `count ${count} is denied`);
-    assert.match(output(rejected).hookSpecificOutput.permissionDecisionReason, new RegExp(`${count}/${count === '5' ? '5' : '5'}`));
+    assert.match(output(rejected).hookSpecificOutput.permissionDecisionReason, new RegExp(`${count}/10`));
   }
+
+  // The installed PreToolUse timeout is 10 seconds and a timed-out hook does not block, so admission must refuse first.
+  authorize('slow-session');
+  const slowStart = Date.now();
+  const slow = preflight('slow-session', turn, {}, { WORKTREE_TEST_MODE: 'slow-status', WORKTREE_TEST_COUNT: '9' });
+  assert.equal(denial(slow), true, 'admission that runs out of time is denied');
+  assert(Date.now() - slowStart < 9500, 'admission answers before the 10-second hook timeout');
 
   authorize('delegated-session');
   assert.equal(denial(preflight('delegated-session', turn, { agent_id: 'subagent-1' })), true);
@@ -555,7 +660,7 @@ try {
   post('concurrent-session');
 
   const sharedCount = path.join(temp, 'shared-worktree-count');
-  fs.writeFileSync(sharedCount, '4');
+  fs.writeFileSync(sharedCount, '9');
   const parallelSessions = ['parallel-session-a', 'parallel-session-b'];
   for (const sess of parallelSessions) authorize(sess);
   const parallelCalls = parallelSessions.map(sess => callAsync('codex', {
@@ -564,21 +669,21 @@ try {
   }, { WORKTREE_TEST_COUNT_FILE: sharedCount }));
   const parallelResults = await Promise.all(parallelCalls);
   const authorizedIndexes = parallelResults.map((result, index) => denial(result) ? -1 : index).filter(index => index >= 0);
-  assert.equal(authorizedIndexes.length, 1, 'only one concurrent request obtains the repo lock at count 4');
+  assert.equal(authorizedIndexes.length, 1, 'only one concurrent request obtains the repo lock at count 9');
   const authorizedSession = parallelSessions[authorizedIndexes[0]];
-  fs.writeFileSync(sharedCount, '5');
+  fs.writeFileSync(sharedCount, '10');
   post(authorizedSession);
-  assert.equal(fs.readFileSync(sharedCount, 'utf8'), '5', 'single authorized creation advances count only to cap');
-  const sixthSession = 'parallel-session-sixth';
-  authorize(sixthSession);
-  assert.equal(denial(preflight(sixthSession, turn, {}, { WORKTREE_TEST_COUNT_FILE: sharedCount })), true, 'count 5 prevents an additional creation');
-  assert.equal(fs.readFileSync(sharedCount, 'utf8'), '5', 'concurrent path cannot exceed five');
+  assert.equal(fs.readFileSync(sharedCount, 'utf8'), '10', 'single authorized creation advances count only to cap');
+  const overCapSession = 'parallel-session-over-cap';
+  authorize(overCapSession);
+  assert.equal(denial(preflight(overCapSession, turn, {}, { WORKTREE_TEST_COUNT_FILE: sharedCount })), true, 'count 10 prevents an additional creation');
+  assert.equal(fs.readFileSync(sharedCount, 'utf8'), '10', 'concurrent path cannot exceed ten');
 
   const nativeSession = 'native-async-session';
   authorize(nativeSession);
   const nativeToolId = 'native-create-tool-id';
   const nativeAdmission = nativeCreate(nativeSession, nativeToolId);
-  assert.equal(denial(nativeAdmission), false, 'native create uses the five-tree admission path');
+  assert.equal(denial(nativeAdmission), false, 'native create uses the capped admission path');
   const nativeLock = path.join(temp, '.git', 'worktree-cap.lock');
   const nativeOperationId = 'native-operation-123';
   nativePostCreate(nativeSession, nativeToolId, { content: [{ type: 'text', text: JSON.stringify({ operationId: nativeOperationId, status: 'pending' }) }] });
@@ -666,7 +771,7 @@ try {
   assert.equal(fs.existsSync(staleLock), false, 'native creation releases repo lock');
   const nativeCapSession = 'claude-cap-session';
   call('claude-user-prompt', { session_id: nativeCapSession, cwd: temp, prompt: 'I authorize creating another worktree.' });
-  const capFailure = call('claude-worktree-create', { session_id: nativeCapSession, cwd: temp, name: 'over-cap' }, { WORKTREE_TEST_COUNT: '5' }, claudeHome);
+  const capFailure = call('claude-worktree-create', { session_id: nativeCapSession, cwd: temp, name: 'over-cap' }, { WORKTREE_TEST_COUNT: '10' }, claudeHome);
   assert.notEqual(capFailure.status, 0, 'native creation rejects at cap');
   assert.equal(fs.existsSync(staleLock), false, 'native failure releases repo lock');
 

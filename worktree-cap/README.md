@@ -15,14 +15,33 @@ still empty. The lock directory is `0700` and its owner file is `0600`.
 
 On installed hook paths, the hook counts every `git worktree list --porcelain`
 entry for the repository being targeted, including the primary checkout. The
-limit is five total worktrees. Before allowing another checkout, it verifies
+limit is ten total worktrees. Before allowing another checkout, it verifies
 origin and the committed branching policy even when the primary checkout is the
-only one present; it also checks every non-primary checkout for uncommitted
-changes and commits not present on the verified policy trunk. Dirty or
-unlanded checkouts block creation and identify the path. Preserve dirty work
-and resolve it first; inspect uncertain status or policy read-only. After the
-affected checkouts are clean and policy is verified, single-trunk repositories
-land through a feature-branch squash PR to `main`/`master`; legacy two-trunk
+only one present; it also refuses while any non-primary checkout holds stale
+work. A checkout does not block when any of these is true:
+
+1. It is clean and its commits are on the verified policy trunk.
+2. It is clean and its HEAD is contained in a branch that `ls-remote` shows on
+   origin now. A tracking ref alone is not proof.
+3. It has a `.landing-hold` file with a reason and a `YYYY-MM-DD` date. A hold
+   missing either is ignored and named in the refusal.
+4. It was active in the last 2 hours: the newest of its HEAD reflog, its index
+   and its uncommitted files. The hook reads status with
+   `--no-optional-locks`, so its own check never counts as activity. Future
+   timestamps are ignored.
+
+Every checkout still counts toward the limit. An unreadable status blocks
+unless the checkout is held. The refusal names each blocking path, why it
+blocks, and how to clear it. Admission stops reading after 7.5 seconds and
+refuses, because a hook that hits the host's 10-second timeout does not block.
+
+Known limits: another tool that rewrites the index (an editor's background
+`git status`) can keep an idle checkout looking active, and dirty work under 2
+hours old does not block even if its owner has already left it. The limit of
+ten bounds both.
+
+To clear a blocker, preserve the work first. Single-trunk repositories land
+through a feature-branch squash PR to `main`/`master`; legacy two-trunk
 repositories use `/reconcile` to the unique verified `dev`/`develop`. Clear CI,
 review, audit, or conflict blockers before retrying. The guard never merges,
 pushes a trunk, creates `dev`/`develop`, or removes a checkout. It denies when
