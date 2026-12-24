@@ -210,3 +210,15 @@ test('--git-dir operands must be literal: $VAR, ~ and globs are unsupported', ()
     assert.equal(fs.existsSync(lock(sub)) || fs.existsSync(lock(meta)), false, `no lock: ${cmd}`);
   }
 });
+
+test('an owner id merely quoted inside another tool_result output does not make the owner finished', () => {
+  const cmd = 'git -C sub worktree add ../t';
+  authorize(sub);
+  assert.equal(denied(pre(meta, cmd, 'tu-quoted-owner')), false);
+  const transcript = path.join(tmp, 'quoted.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-other', content: 'grep hit: tu-quoted-owner' }] } }) + '\n');
+  authorize(sub);
+  const r = run('claude-pretool', { cwd: meta, tool_use_id: 'tu-next2', transcript_path: transcript, tool_name: 'Bash', tool_input: { command: cmd } });
+  assert.equal(denied(r), true, 'still held');
+  post(meta, cmd, 'tu-quoted-owner');
+});

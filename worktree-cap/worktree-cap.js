@@ -294,7 +294,13 @@ function transcriptHasResult(file, toolUseId) {
   if (typeof file !== 'string' || !path.isAbsolute(file) || !toolUseId) return false;
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
-  return text.split('\n').some(line => line.includes('"tool_result"') && line.includes(JSON.stringify(toolUseId)));
+  // Match a real tool_result block's tool_use_id field, never a substring of some other tool's output.
+  return text.split('\n').some(line => {
+    if (!line.includes(toolUseId)) return false;
+    let record; try { record = JSON.parse(line); } catch { return false; }
+    const content = record && record.message && record.message.content;
+    return Array.isArray(content) && content.some(block => block && block.type === 'tool_result' && block.tool_use_id === toolUseId);
+  });
 }
 
 function recoverPath(common) { return path.join(common, 'worktree-cap.recover'); }
@@ -307,7 +313,7 @@ function recoveryBusy(common) { return fs.existsSync(recoverPath(common)); }
 
 function recoveryHint(common) {
   const mutex = recoverPath(common);
-  return ` A lock-recovery mutex exists at ${mutex}. If no worktree-cap process is running, remove it with: rm -r '${mutex}'`;
+  return ` A lock-recovery mutex exists at ${mutex}. If no worktree-cap process is running, remove it with: rm -r '${mutex.replace(/'/g, "'\\''")}'`;
 }
 
 /**
