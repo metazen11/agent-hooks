@@ -100,3 +100,12 @@ test('an agent cannot grant itself: only the operator runs grant, outside the to
   const ok = run(['claude-pretool'], { session_id: 'session-abcdef12', tool_use_id: 'x2', cwd: repo, tool_name: 'Bash', tool_input: { command: 'grep grant README.md' } });
   assert.equal(ok.stdout, '');
 });
+
+test('a hand-written grant cannot outlast 72 hours by starting in the future, and issuing one is audited', () => {
+  const file = path.join(state, 'worktree-cap', grantFiles()[0]);
+  const grant = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const start = Date.now() + 1000 * 3600 * 1000;
+  fs.writeFileSync(file, JSON.stringify({ ...grant, created: start, expires: start + 3600 * 1000 }));
+  assert.match(create('sixth').stderr, /Unresolved worktrees block creation/);
+  assert.match(fs.readFileSync(path.join(state, 'worktree-cap', 'native-audit.jsonl'), 'utf8'), /"grant_issued"/);
+});

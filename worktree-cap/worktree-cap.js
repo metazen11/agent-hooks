@@ -297,7 +297,7 @@ function readGrant(common) {
   let grant;
   try { grant = JSON.parse(fs.readFileSync(grantPath(common), 'utf8')); } catch { return null; }
   const valid = grant && grant.common_hash === sha(common) && Number.isFinite(grant.created) && Number.isFinite(grant.expires)
-    && grant.expires >= Date.now() && grant.expires - grant.created <= GRANT_MAX_HOURS * 3600 * 1000;
+    && grant.created <= Date.now() && grant.expires >= Date.now() && grant.expires - grant.created <= GRANT_MAX_HOURS * 3600 * 1000;
   return valid ? grant : null;
 }
 
@@ -309,15 +309,20 @@ function writeGrant(repo, hoursText) {
   ensureStateDir();
   const created = Date.now();
   const expires = created + hours * 3600 * 1000;
+  auditGrant('grant_issued', common, { expires });
   atomicJson(grantPath(common), { common_hash: sha(common), created, expires });
   process.stdout.write(`granted: up to ${CAP} worktrees for ${common} until ${new Date(expires).toISOString()}\n`);
+}
+
+function auditGrant(event, common, extra) {
+  fs.appendFileSync(AUDIT_FILE, `${JSON.stringify({ event, at: new Date().toISOString(), common_hash: sha(common), ...extra })}\n`, { mode: 0o600 });
 }
 
 // A grant is reusable until it expires and every use is audited; without one, the one-shot owner-intent token decides.
 function authorized(input, common, platform) {
   const grant = readGrant(common);
   if (!grant) return consumeToken(input, common, platform);
-  fs.appendFileSync(AUDIT_FILE, `${JSON.stringify({ event: 'grant_used', at: new Date().toISOString(), common_hash: grant.common_hash, session: sha(String(input.session_id)) })}\n`, { mode: 0o600 });
+  auditGrant('grant_used', common, { session: sha(String(input.session_id)) });
   return true;
 }
 
