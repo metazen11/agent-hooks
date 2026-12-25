@@ -8,7 +8,9 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { contentLanded } = require('../lib/squash-landed.js');
 
-const CAP = 5;
+// Ten per repository; the environment can only lower it.
+const CAP = Math.min(Number.parseInt(process.env.WORKTREE_CAP, 10) || 10, 10);
+const GRANT_MAX_HOURS = 72;
 const TOKEN_TTL_MS = 2 * 60 * 1000;
 const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'worktree-cap');
 const NATIVE_CREATE_TOOL = 'mcp__codex_app__create_worktree';
@@ -204,7 +206,8 @@ function worktreeAdmission(common) {
   if (counted >= CAP) return `Worktree cap reached (${counted}/${CAP}) for this repository.`;
   if (!target) return 'Cannot verify this repository’s authorized integration trunk from current origin refs and policy; inspect origin and the committed policy read-only, then retry only after they are unambiguous.';
   const nonPrimary = entries.slice(1).filter(entry => !exempt.has(entry));
-  if (!nonPrimary.length) return null;
+  // Under a standing grant parallel lanes are expected to be dirty or unlanded; the cap and the trunk policy still hold.
+  if (!nonPrimary.length || readGrant(common)) return null;
   const unresolved = [];
   for (const entry of nonPrimary) {
     const status = runGit(['-C', entry.path, 'status', '--porcelain', '--untracked-files=all'], entry.path);
@@ -285,6 +288,37 @@ function consumeToken(input, common, platform) {
   if (valid || !token) { try { fs.unlinkSync(aside); } catch { /* best effort */ } return !!valid; }
   try { fs.renameSync(aside, file); } catch { try { fs.unlinkSync(aside); } catch { /* best effort */ } }
   return false;
+}
+
+// Standing grant: the operator runs `node worktree-cap.js grant <repo> <hours>` once instead of authorizing every worktree.
+function grantPath(common) { return path.join(STATE_DIR, `grant-${sha(common)}.json`); }
+
+function readGrant(common) {
+  let grant;
+  try { grant = JSON.parse(fs.readFileSync(grantPath(common), 'utf8')); } catch { return null; }
+  const valid = grant && grant.common_hash === sha(common) && Number.isFinite(grant.created) && Number.isFinite(grant.expires)
+    && grant.expires >= Date.now() && grant.expires - grant.created <= GRANT_MAX_HOURS * 3600 * 1000;
+  return valid ? grant : null;
+}
+
+function writeGrant(repo, hoursText) {
+  const hours = Number(hoursText);
+  const common = repo && fs.existsSync(repo) ? commonDir(path.resolve(repo)) : null;
+  if (!common) fail('grant: not a git repository');
+  if (!(hours > 0 && hours <= GRANT_MAX_HOURS)) fail(`grant: hours must be between 0 and ${GRANT_MAX_HOURS}`);
+  ensureStateDir();
+  const created = Date.now();
+  const expires = created + hours * 3600 * 1000;
+  atomicJson(grantPath(common), { common_hash: sha(common), created, expires });
+  process.stdout.write(`granted: up to ${CAP} worktrees for ${common} until ${new Date(expires).toISOString()}\n`);
+}
+
+// A grant is reusable until it expires and every use is audited; without one, the one-shot owner-intent token decides.
+function authorized(input, common, platform) {
+  const grant = readGrant(common);
+  if (!grant) return consumeToken(input, common, platform);
+  fs.appendFileSync(AUDIT_FILE, `${JSON.stringify({ event: 'grant_used', at: new Date().toISOString(), common_hash: grant.common_hash, session: sha(String(input.session_id)) })}\n`, { mode: 0o600 });
+  return true;
 }
 
 function lockPath(common) { return path.join(common, 'worktree-cap.lock'); }
@@ -509,8 +543,8 @@ function nativeCreatePreflight(input) {
     const count = entries ? entries.length : null;
     const admission = worktreeAdmission(common);
     if (admission) deny('codex', admission);
-    if (count === null || count >= CAP) deny('codex', 'Cannot verify capacity below the five-worktree cap.');
-    if (!consumeToken(input, common, 'codex')) deny('codex', 'No unexpired owner-intent request is available for this repository and turn.');
+    if (count === null || count >= CAP) deny('codex', 'Cannot verify capacity below the worktree cap.');
+    if (!authorized(input, common, 'codex')) deny('codex', 'No unexpired owner-intent request is available for this repository and turn.');
     const owner = readLockOwner(common);
     if (!owner || !updateLockOwner(common, owner, {
       native_create: true,
@@ -816,7 +850,7 @@ function preflight(input, event, platform) {
   try {
     const admission = worktreeAdmission(common);
     if (admission) deny(event, admission);
-    if (!consumeToken(input, common, platform)) deny(event, 'No unexpired owner-intent request is available for this repository and turn.');
+    if (!authorized(input, common, platform)) deny(event, 'No unexpired owner-intent request is available for this repository and turn.');
     // No durable lock reference => PostToolUse could release the wrong repo after a `cd`: fail closed, lock released below.
     if (!recordLockRef(common, input)) deny(event, 'Cannot persist the worktree lock reference (state directory unwritable); worktree creation is denied. Fix: check XDG_STATE_HOME permissions and free space.');
     keepLock = true;
@@ -834,7 +868,7 @@ function createClaudeWorktree(input) {
   try {
     const admission = worktreeAdmission(common);
     if (admission) fail(admission);
-    if (!consumeToken(input, common, 'claude')) fail('no unexpired owner-intent request is available for this repository');
+    if (!authorized(input, common, 'claude')) fail('no unexpired owner-intent request is available for this repository');
     const name = typeof input.name === 'string' ? input.name : '';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name) || name === '.' || name === '..') fail('invalid Claude worktree name');
     const repoName = path.basename(root).replace(/[^A-Za-z0-9._-]/g, '_');
@@ -848,6 +882,7 @@ function createClaudeWorktree(input) {
 
 function main() {
   const event = process.argv[2];
+  if (event === 'grant') { writeGrant(process.argv[3], process.argv[4]); return; }
   const input = readInput();
   if (event === 'codex-user-prompt') { issueToken(input, 'codex'); return; }
   if (event === 'claude-user-prompt') { issueToken(input, 'claude'); return; }
@@ -868,6 +903,8 @@ function main() {
     return;
   }
   if (event === 'codex' || event === 'claude-pretool') {
+    // A guard against an agent authorizing itself by the documented command, not a sandbox.
+    if (/worktree-cap(\.js)?["']?\s+["']?grant\b/.test(String(input.tool_input?.command || input.tool_input?.cmd || ''))) deny(event, 'Only the operator may issue a worktree grant, from their own terminal.');
     if (event === 'codex' && toolName(input) === NATIVE_CREATE_TOOL) { nativeCreatePreflight(input); return; }
     const matched = event === 'codex' ? isWorktreeRequest(input) : isDirectGitWorktreeAdd(input);
     if (matched) preflight(input, event, event === 'codex' ? 'codex' : 'claude');
@@ -891,4 +928,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { ownerIntent, worktreeCount, worktreeAdmission, targetRepository, isWorktreeRequest, commonDir, stateIdentity };
+module.exports = { CAP, ownerIntent, worktreeCount, worktreeAdmission, targetRepository, isWorktreeRequest, commonDir, stateIdentity };

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
+process.env.WORKTREE_CAP = '5'; // these fixtures build exactly five checkouts; the shipped default is pinned in tests/grant.test.js
 const { ownerIntent, targetRepository, worktreeAdmission } = require('./worktree-cap.js');
 
 const hook = path.join(__dirname, 'worktree-cap.js');
