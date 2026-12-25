@@ -1,6 +1,6 @@
 ---
 name: engineering-contract
-version: 1.1.0
+version: 1.2.0
 status: active
 scope: cross-project, cross-agent
 parties:
@@ -311,7 +311,7 @@ Other agents (Codex, Anvil, future Claude sessions) read code cold. They lack th
 ### Obligations
 - Agents **MUST** reuse the task's assigned existing checkout by default. The orchestrator records its path, branch, HEAD, dirty state, and file ownership before dispatch.
 - Subagents may write in that checkout when their assigned paths are bounded and disjoint. The orchestrator **MUST** name each agent's exact write scope and serialize any overlapping scope; a worktree is not the default isolation mechanism.
-- A new worktree requires an explicit owner request and the installed `worktree-cap` guard must verify fewer than five total registered worktrees, including the primary checkout, plus no dirty or unlanded non-primary worktree. If policy or current remote state cannot be verified, creation is denied. Hook coverage limits remain documented.
+- A new worktree requires an explicit owner request and the installed `worktree-cap` guard must verify fewer than ten total registered worktrees, including the primary checkout, plus no dirty or unlanded non-primary worktree. A standing authorization issued by the owner (at most 72 hours, see the hook's README) counts as that request for every worktree opened before it expires, and waives only the dirty/unlanded check. Agents **MUST NOT** issue one. If policy or current remote state cannot be verified, creation is denied. Hook coverage limits remain documented.
 - Read-only subagents (Explore, code-reviewer in read-only mode, security-auditor) **MAY** inspect the assigned checkout.
 - When an isolated checkout is explicitly authorized, the orchestrator **MUST** inspect and reconcile its contribution into the task's assigned working branch.
 - Parallel work remains reviewable and race-safe through explicit file ownership, serialized overlap, and orchestrator review, whether agents share a checkout or use a specifically authorized isolated checkout.
@@ -364,4 +364,5 @@ it belongs in a separate `guidelines.md` document, not here. Contracts have teet
 
 ## Changelog
 
+- 1.2.0 — Raised the worktree limit to ten and added the owner's time-boxed standing authorization.
 - 1.1.0 — Replaced default per-subagent worktree isolation with assigned-checkout reuse, disjoint write ownership, and a five-worktree/reconcile gate.

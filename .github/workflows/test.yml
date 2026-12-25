@@ -31,7 +31,7 @@ jobs:
           exit $fail
 
       - name: Run worktree-cap tests (node, not test-*.sh)
-        run: node worktree-cap/test.js
+        run: node worktree-cap/test.js && node --test worktree-cap/tests/*.test.js
 
       - name: Discover and run every test-*.sh under per-hook directories
         run: |

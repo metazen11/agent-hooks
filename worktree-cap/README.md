@@ -15,7 +15,7 @@ still empty. The lock directory is `0700` and its owner file is `0600`.
 
 On installed hook paths, the hook counts every `git worktree list --porcelain`
 entry for the repository being targeted, including the primary checkout. The
-limit is five total worktrees. Before allowing another checkout, it verifies
+limit is ten total worktrees (`WORKTREE_CAP` can only lower it). Before allowing another checkout, it verifies
 origin and the committed branching policy even when the primary checkout is the
 only one present; it also checks every non-primary checkout for uncommitted
 changes and commits not present on the verified policy trunk. Dirty or
@@ -36,6 +36,19 @@ and exits 2 (fail closed). Claude's native
 `WorktreeCreate` handler creates the worktree itself under
 `~/.claude/worktrees/<repository>/<name>` because that handler replaces
 Claude's default Git worktree creation.
+
+## Standing grant
+
+Without a grant, each worktree needs one owner-intent prompt (one use, two
+minutes) and every other worktree must be clean and landed. For parallel lanes
+the operator runs this once in their own terminal:
+
+    node worktree-cap.js grant <repo> <hours>   # at most 72
+
+Until it expires, worktrees for that repository open without a per-turn token
+and unlanded lanes do not block. The cap, the policy check and the lock still
+apply, and each use is appended to `native-audit.jsonl`. Revoke it by deleting
+`grant-*.json` in the state directory. Agent tool calls that run `grant` are denied.
 
 For recognized hook paths, a repo-common-dir lock serializes the count and
 authorization check. Claude native creation holds it through `git worktree add`;
