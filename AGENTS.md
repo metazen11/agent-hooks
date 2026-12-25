@@ -7,7 +7,7 @@ latest comments and linked task before claiming work. Reuse the task's assigned
 existing checkout by default; parallel agents may share it with explicit,
 non-overlapping file ownership and coordinated handoffs. A separate worktree is
 an exception: it requires explicit owner authorization and admission by the
-installed `worktree-cap` guard, which enforces the five-total limit and checks
+installed `worktree-cap` guard, which enforces the ten-total limit and checks
 for dirty or unlanded non-primary checkouts. Record the exact SHA,
 branch/worktree, affected files, state, evidence, remaining work, and blockers.
 Issue comments are coordination records, not atomic locks or approval overrides.
